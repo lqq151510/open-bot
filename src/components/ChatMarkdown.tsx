@@ -14,7 +14,7 @@ import { createMarkdownRenderCache } from "@/lib/markdown-render-cache";
 
 import { parseFenceInfo } from "../lib/code-block";
 import { markdownImageName, markdownImageOpenUrl } from "../lib/markdown-image";
-import { repairMarkdownTables } from "../lib/markdown-tables";
+import { markdownTableLayout } from "../lib/markdown-tables";
 import { TRANSCRIPT_WINDOW_SIZE } from "../lib/transcript-window";
 import { windowsPathDestinations } from "../../shared/markdown-windows-paths";
 import { GITHUB_REF_CLASS, isUseMyComputerUrl, LINK_CLASS, UseMyComputerLink, usePageOpener, withPageOpen } from "./ChatLinks";
@@ -521,7 +521,18 @@ function normalizeMessageMarkdown(text: string) {
   const cached = normalizedCache.get(text);
   if (cached) return cached;
   const imageOffsets = text.includes(MARKDOWN_IMAGE) ? new Map<number, number>() : undefined;
-  const source = normalizeMathDelimiters(imageOffsets ? text : repairMarkdownTables(text), imageOffsets);
+  const tables = markdownTableLayout(text);
+  const source = normalizeMathDelimiters(tables.source, imageOffsets);
+  if (imageOffsets && tables.insertions.length) {
+    for (const [normalized, repaired] of imageOffsets) {
+      let original = repaired;
+      for (const { at, value } of tables.insertions) {
+        if (original < at + value.length) break;
+        original -= value.length;
+      }
+      imageOffsets.set(normalized, original);
+    }
+  }
   if (normalizedCache.size >= NORMALIZED_CACHE_MAX) {
     const first = normalizedCache.keys().next().value;
     if (first !== undefined) normalizedCache.delete(first);
@@ -578,6 +589,7 @@ export function messageNeedsKatex(text: string): boolean {
 interface MessageScope {
   message?: MessageAttachmentContext;
   imageOffsets?: Map<number, number>;
+  messageOffset?: (offset: number) => number;
   threads: ThreadRefsValue["threads"];
   currentBotId?: string;
   delivered?: DeliveredFiles;
@@ -604,13 +616,14 @@ function MarkdownCode({ node, children }: BlockProps) {
 }
 
 function MarkdownImage(props: ComponentProps<"img"> & ExtraProps) {
-  const { message, imageOffsets } = useContext(MessageScopeContext);
+  const { message, imageOffsets, messageOffset } = useContext(MessageScopeContext);
   const { src, alt } = props;
   if (!src) {
     return <span className="text-[12px] text-danger" role="alert">{t("attach.imageUnavailable")}</span>;
   }
   const filePath = localFilePath(src) ?? undefined;
-  const sourceOffset = props.node?.position?.start.offset;
+  const position = props.node?.position?.start.offset;
+  const contentOffset = position === undefined ? undefined : imageOffsets?.get(position) ?? position;
   return (
     <MarkdownImagePreview
       src={src}
@@ -618,7 +631,7 @@ function MarkdownImage(props: ComponentProps<"img"> & ExtraProps) {
       openUrl={markdownImageOpenUrl(typeof (props as Record<string, unknown>)["data-open-url"] === "string" ? String((props as Record<string, unknown>)["data-open-url"]) : src)}
       filePath={filePath}
       message={filePath ? message : undefined}
-      sourceOffset={sourceOffset === undefined ? undefined : imageOffsets?.get(sourceOffset) ?? sourceOffset}
+      sourceOffset={contentOffset === undefined ? undefined : messageOffset?.(contentOffset) ?? contentOffset}
     />
   );
 }
@@ -780,14 +793,14 @@ export function clearChatMarkdownCache(): void {
   markdownCache.clear();
 }
 
-function ChatMarkdownComponent({ text, message, mentionPeers = NO_MENTION_PEERS, everyone = false, mentionPerson, delivered, originals }: {
-  text: string; message?: MessageAttachmentContext;
+function ChatMarkdownComponent({ text, message, sourceOffset = 0, originalOffset, mentionPeers = NO_MENTION_PEERS, everyone = false, mentionPerson, delivered, originals }: {
+  text: string; message?: MessageAttachmentContext; sourceOffset?: number; originalOffset?: (offset: number) => number;
   mentionPeers?: readonly MentionPeer[]; everyone?: boolean; mentionPerson?: MentionPerson;
   /** Delivered copies by file name, and the originals those copies came from (copy path -> original). */
   delivered?: DeliveredFiles; originals?: DeliveredFiles;
 }) {
   const visible = stripGrokModeDirectives(text);
-  const { thought, inProgress, content } = extractThinkingBlock(visible);
+  const { thought, inProgress, content, originalContentOffset } = extractThinkingBlock(visible);
   const targetText = thought !== null ? content : visible;
   // use() may be called conditionally: only a message that can hold a thread link subscribes to the thread list.
   const { threads, bots, currentBotId } = MAY_LINK_THREAD.test(targetText) ? use(ThreadRefsContext) : NO_THREAD_REFS;
@@ -824,8 +837,12 @@ function ChatMarkdownComponent({ text, message, mentionPeers = NO_MENTION_PEERS,
     if (linksBots) remarkPlugins.push(remarkBotRefs(botCandidates));
     return Markdown({ children: source, remarkPlugins, rehypePlugins: rehypePluginsFor(mathPlugin), urlTransform: chatUrlTransform, components: MARKDOWN_COMPONENTS });
   });
+  const messageOffset = (offset: number) => {
+    const displayOffset = sourceOffset + text.length - visible.length + (originalContentOffset?.(offset) ?? offset);
+    return originalOffset?.(displayOffset) ?? displayOffset;
+  };
   return (
-    <MessageScopeContext.Provider value={{ message, imageOffsets, threads, currentBotId, delivered, originals }}>
+    <MessageScopeContext.Provider value={{ message, imageOffsets, messageOffset, threads, currentBotId, delivered, originals }}>
       {thought !== null && <GrokThinkingBubble thought={thought} inProgress={inProgress} />}
       {targetText ? <div className="chat-md min-w-0 [&>*+*]:mt-2">{markdown}</div> : null}
     </MessageScopeContext.Provider>
@@ -842,7 +859,7 @@ export function samePeers(previous: readonly MentionPeer[], next: readonly Menti
 }
 
 export const ChatMarkdown = memo(ChatMarkdownComponent, (previous, next) => (
-  previous.text === next.text
+  previous.text === next.text && previous.sourceOffset === next.sourceOffset && previous.originalOffset === next.originalOffset
   && samePeers(previous.mentionPeers ?? NO_MENTION_PEERS, next.mentionPeers ?? NO_MENTION_PEERS)
   && previous.everyone === next.everyone && sameMentionPerson(previous.mentionPerson, next.mentionPerson)
   && previous.message?.threadId === next.message?.threadId

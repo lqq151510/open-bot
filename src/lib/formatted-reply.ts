@@ -1,3 +1,5 @@
+import { markdownTableLayout } from "./markdown-tables";
+
 const TABLE_DIVIDER = /^ {0,3}\|? *:?-{3,}:? *\|/m;
 const BLOCK_MARKDOWN = [
   /^ {0,3}(?:[-*+]|\d{1,3}[.)]) \S/m,
@@ -9,13 +11,13 @@ const BLOCK_MARKDOWN = [
 
 /** A reply with block markdown (a list, heading, code, quote or table) reads as a document, not a chat line. */
 export function isFormattedReply(text: string): boolean {
-  return BLOCK_MARKDOWN.some((pattern) => pattern.test(text));
+  return BLOCK_MARKDOWN.some((pattern) => pattern.test(text)) || markdownTableLayout(text).ranges.length > 0;
 }
 
 /** A formatted reply reads at prose width; one with a table takes the message's full width so every column shows,
  * and its prose stays at reading width (`.chat-wide` in styles.css). */
 export function formattedReplyWidth(text: string): string {
-  return TABLE_DIVIDER.test(text)
+  return TABLE_DIVIDER.test(text) || markdownTableLayout(text).ranges.length > 0
     ? "chat-wide w-full max-w-[var(--chat-card-pct)]"
     : "w-full max-w-[min(var(--chat-prose-max),var(--chat-card-pct))]";
 }
@@ -23,42 +25,28 @@ export function formattedReplyWidth(text: string): string {
 export interface ReplyBlock {
   kind: "prose" | "table";
   text: string;
+  sourceOffset?: number;
 }
 
-const PIPE_ROW = /^ {0,3}\|/;
-const DELIMITER_ROW = /^ {0,3}\|?(?: *:?-+:? *\|)+(?: *:?-+:? *)?$/;
-const FENCE = /^ {0,3}(```|~~~)/;
-
-/** Splits a reply into prose and its tables, so Simple mode can draw each table as its own card. A table starts at a
- * top-level line opening with "|" that a delimiter row follows, and runs while its lines open with "|"; nothing inside a
- * code fence counts. A reply with no table comes back as one prose block. */
 export function splitReplyBlocks(text: string): ReplyBlock[] {
-  const lines = text.split(/\r?\n/);
+  const { ranges, hasDefinitions } = markdownTableLayout(text);
+  if (!ranges.length) return [{ kind: "prose", text }];
+  // Markdown reference definitions are scoped to the whole document.
+  if (hasDefinitions || /<(?:think|thought)>/i.test(text)) return [{ kind: "table", text }];
   const blocks: ReplyBlock[] = [];
-  const push = (kind: ReplyBlock["kind"], chunk: string[]) => {
-    const body = chunk.join("\n").replace(/^\n+|\n+$/g, "");
+  const push = (kind: ReplyBlock["kind"], start: number, end: number) => {
+    const slice = text.slice(start, end);
+    const body = slice.replace(/^[\r\n]+|[\r\n]+$/g, "");
     if (!body.trim()) return;
-    const last = blocks.at(-1);
-    if (kind === "prose" && last?.kind === "prose") last.text = `${last.text}\n\n${body}`;
-    else blocks.push({ kind, text: body });
+    const offset = start + slice.indexOf(body);
+    blocks.push({ kind, text: body, ...(offset && body.includes("![") ? { sourceOffset: offset } : {}) });
   };
-  let prose: string[] = [];
-  let fence: string | null = null;
-  for (let index = 0; index < lines.length; index++) {
-    const line = lines[index]!;
-    const marker = FENCE.exec(line)?.[1];
-    if (marker && (!fence || marker === fence)) fence = fence ? null : marker;
-    if (fence || marker || !PIPE_ROW.test(line) || !DELIMITER_ROW.test(lines[index + 1] ?? "")) {
-      prose.push(line);
-      continue;
-    }
-    let end = index + 2;
-    while (end < lines.length && PIPE_ROW.test(lines[end]!)) end++;
-    push("prose", prose);
-    prose = [];
-    push("table", lines.slice(index, end));
-    index = end - 1;
+  let start = 0;
+  for (const range of ranges) {
+    push("prose", start, range.start);
+    push("table", range.start, range.end);
+    start = range.end;
   }
-  push("prose", prose);
-  return blocks.length ? blocks : [{ kind: "prose", text }];
+  push("prose", start, text.length);
+  return blocks;
 }

@@ -1,4 +1,5 @@
 import { fromMarkdown } from "mdast-util-from-markdown";
+import { TRANSCRIPT_WINDOW_SIZE } from "./transcript-window";
 
 const DELIMITER_CELL = /^:?-+:?$/;
 
@@ -104,20 +105,106 @@ function repairParagraph(text: string): string {
   return out.join("\n");
 }
 
-export function repairMarkdownTables(text: string): string {
-  if (!text.includes("|")) return text;
+interface TableRange { start: number; end: number }
+interface Insertion { at: number; value: string }
+interface TableLayout {
+  source: string;
+  ranges: TableRange[];
+  insertions: Insertion[];
+  hasDefinitions: boolean;
+}
+
+type Paragraph = Extract<ReturnType<typeof fromMarkdown>["children"][number], { type: "paragraph" }>;
+
+function rowShape(line: string) {
+  if (/^(?: {4}| *\t)/.test(line)) return;
+  const trimmed = line.trim();
+  const fields = trimmed.split(/(?<!\\)\|/);
+  if (fields.length < 2) return;
+  const left = fields[0] === "", right = fields.at(-1) === "";
+  if (left) fields.shift();
+  if (right) fields.pop();
+  if (!fields.length || fields.every((field) => !field.trim())) return;
+  return { width: fields.length, left, right, spaced: /\s\|\s/.test(trimmed) };
+}
+
+function tableRanges(node: Paragraph, text: string, ranges: TableRange[], insertions: Insertion[]) {
+  const start = node.position!.start.offset!;
+  const end = node.position!.end.offset!;
+  const paragraph = text.slice(start, end);
+  const lines = [...paragraph.matchAll(/[^\r\n]+/g)].map((match) => ({
+    value: match[0], start: start + match.index, end: start + match.index + match[0].length,
+  }));
+  const blocked = new Set<number>();
+  for (const child of node.children) {
+    if (child.type === "text" || child.type === "break") continue;
+    const pos = child.position!;
+    if (pos.start.line === pos.end.line && !/(?<!\\)\|/.test(text.slice(pos.start.offset, pos.end.offset))) continue;
+    for (let line = pos.start.line; line <= pos.end.line; line++) blocked.add(line - node.position!.start.line);
+  }
+  const shapes = lines.map((line, index) => blocked.has(index) ? undefined : rowShape(line.value));
+  for (let i = 0; i + 1 < lines.length; i++) {
+    const header = shapes[i];
+    if (!header || isDelimiterRow(lines[i].value)) continue;
+    const explicit = isDelimiterRow(lines[i + 1].value);
+    const matches = (n: number) => {
+      const data = shapes[n];
+      return data && data.width === header.width && data.left === header.left && data.right === header.right;
+    };
+    if (!explicit && (header.width < 2 || !matches(i + 1))) continue;
+    let last = i + 1;
+    while (last + 1 < lines.length && (explicit ? /^ {0,3}\|/.test(lines[last + 1].value) || shapes[last + 1] : matches(last + 1))) last++;
+    if (!explicit) {
+      // Bare compact pipes also occur in expressions. A third matching row distinguishes the tabular form.
+      if (!header.left && !header.right && !(header.spaced && shapes[i + 1]?.spaced) && last === i + 1) continue;
+      const newline = text.slice(lines[i].end, lines[i + 1].start);
+      if (i > 0) insertions.push({ at: lines[i].start, value: newline });
+      insertions.push({ at: lines[i].end, value: newline + row(Array<string>(header.width).fill("---")) });
+      if (last < lines.length - 1) insertions.push({ at: lines[last].end, value: newline });
+    }
+    ranges.push({ start: lines[i].start, end: lines[last].end });
+    i = last;
+  }
+}
+
+const layouts = new Map<string, TableLayout>();
+
+export function markdownTableLayout(text: string): TableLayout {
+  const cached = layouts.get(text);
+  if (cached) return cached;
+  const layout: TableLayout = { source: text, ranges: [], insertions: [], hasDefinitions: false };
+  if (!text.includes("|") || (!text.includes("\n") && !DELIMITER_RUN.test(text))) return layout;
   const out: string[] = [];
   let cursor = 0;
+  const hasImages = text.includes("![");
   for (const node of fromMarkdown(text).children) {
+    if (node.type === "definition") layout.hasDefinitions = true;
     if (node.type !== "paragraph") continue;
-    const start = node.position?.start.offset;
-    const end = node.position?.end.offset;
-    if (start === undefined || end === undefined) continue;
+    const start = node.position!.start.offset!, end = node.position!.end.offset!;
     const paragraph = text.slice(start, end);
-    if (/[`\\]/.test(paragraph)) continue;
-    out.push(text.slice(cursor, start), repairParagraph(paragraph));
+    if (!paragraph.includes("|")) continue;
+    const firstInsertion = layout.insertions.length;
+    tableRanges(node, text, layout.ranges, layout.insertions);
+    let repaired = paragraph;
+    if (firstInsertion < layout.insertions.length) {
+      const pieces: string[] = [];
+      let from = start;
+      for (const { at, value } of layout.insertions.slice(firstInsertion)) {
+        pieces.push(text.slice(from, at), value);
+        from = at;
+      }
+      repaired = pieces.join("") + text.slice(from, end);
+    }
+    if (!hasImages && !/[`\\]/.test(paragraph)) repaired = repairParagraph(repaired);
+    out.push(text.slice(cursor, start), repaired);
     cursor = end;
   }
-  out.push(text.slice(cursor));
-  return out.join("");
+  layout.source = out.join("") + text.slice(cursor);
+  if (layouts.size >= TRANSCRIPT_WINDOW_SIZE * 2) layouts.delete(layouts.keys().next().value!);
+  layouts.set(text, layout);
+  return layout;
+}
+
+export function repairMarkdownTables(text: string): string {
+  return markdownTableLayout(text).source;
 }

@@ -9,14 +9,48 @@ const SYSTEM_TAG_BLOCK_REGEX = /(?:(?:The following is a|Notice: This is a)\s*<S
 const UNCLOSED_SYSTEM_TAG_REGEX = /(?:(?:The following is a|Notice: This is a)\s*<SYSTEM_(?:MESSAGE|NOTIFICATION)>[^\n]*\n*)?<SYSTEM_(?:MESSAGE|NOTIFICATION)>[\s\S]*$/gi;
 const ORPHANED_TAG_REGEX = /<\/?SYSTEM_(?:MESSAGE|NOTIFICATION)>/gi;
 
+const FILTERS = [SYSTEM_TAG_BLOCK_REGEX, UNCLOSED_SYSTEM_TAG_REGEX, PREAMBLE_REGEX, ORPHANED_TAG_REGEX];
+type Removal = { at: number; length: number };
+
+function filterHarnessText(text: string, removed?: Removal[][]): string {
+  for (const pattern of FILTERS) {
+    if (!removed) {
+      text = text.replace(pattern, "");
+      continue;
+    }
+    const step: Removal[] = [];
+    text = text.replace(pattern, (match, at: number) => {
+      step.push({ at, length: match.length });
+      return "";
+    });
+    if (step.length) removed.unshift(step);
+  }
+  return text;
+}
+
 /** Strips leaked harness system messages and prompt injection preambles from text. */
 export function stripLeakedSystemHarnessMessages(text: string | null | undefined): string {
-  if (!text || typeof text !== "string") return "";
-  let result = text.replace(SYSTEM_TAG_BLOCK_REGEX, "");
-  result = result.replace(UNCLOSED_SYSTEM_TAG_REGEX, "");
-  result = result.replace(PREAMBLE_REGEX, "");
-  result = result.replace(ORPHANED_TAG_REGEX, "");
-  return result.trim();
+  return typeof text === "string" ? filterHarnessText(text).trim() : "";
+}
+
+/** Markdown file requests refer to image positions in the stored message, before notices and whitespace were removed. */
+export function messageDisplayText(raw: string): { text: string; originalOffset?: (offset: number) => number } {
+  if (!raw.includes("![")) return { text: stripLeakedSystemHarnessMessages(raw) };
+  const removed: Removal[][] = [];
+  const filtered = filterHarnessText(raw, removed);
+  const leading = filtered.length - filtered.trimStart().length;
+  const text = filtered.trim();
+  if (!leading && !removed.length) return { text };
+  return { text, originalOffset(offset) {
+    let source = offset + leading;
+    for (const step of removed) {
+      for (const gap of step) {
+        if (gap.at > source) break;
+        source += gap.length;
+      }
+    }
+    return source;
+  } };
 }
 
 /** Returns true if the message text consists entirely of leaked system harness messages. */

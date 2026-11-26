@@ -12,7 +12,7 @@ export function ReplyBlocks({ blocks, join, citation, tray, render }: {
   join?: BubbleJoin;
   citation: { messageId: string; ownerType: "bot" | "group"; ownerId: string; threadId: string };
   tray?: ReactNode;
-  render: (text: string) => ReactNode;
+  render: (text: string, sourceOffset?: number) => ReactNode;
 }) {
   const last = blocks.length - 1;
   return (
@@ -26,11 +26,11 @@ export function ReplyBlocks({ blocks, join, citation, tray, render }: {
     >
       {blocks.map((block, index) => {
         const body = block.kind === "table"
-          ? <div key={index} data-reply-table className="my-2 w-full max-w-[var(--chat-card-pct)] first:mt-0 last:mb-0">{render(block.text)}</div>
+          ? <div key={index} data-reply-table className="my-2 w-full max-w-[var(--chat-card-pct)] first:mt-0 last:mb-0">{render(block.text, block.sourceOffset)}</div>
           : (
             <div key={index} data-chat-bubble="simple" className={cn("w-fit", SIMPLE_BUBBLE_MAX, SIMPLE_BOT_BUBBLE,
               joinedCorners("start", { above: index === 0 && Boolean(join?.above), below: index === last && Boolean(join?.below) }))}>
-              {render(block.text)}
+              {render(block.text, block.sourceOffset)}
             </div>
           );
         return index === 0 && tray ? <div key={index} className="flex w-full items-center gap-1.5">{body}{tray}</div> : body;

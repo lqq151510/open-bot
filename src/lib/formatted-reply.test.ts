@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isFormattedReply, splitReplyBlocks } from "./formatted-reply";
+import { formattedReplyWidth, isFormattedReply, splitReplyBlocks } from "./formatted-reply";
 
 describe("isFormattedReply", () => {
   it.each([
@@ -26,6 +26,33 @@ describe("isFormattedReply", () => {
 });
 
 describe("splitReplyBlocks", () => {
+  it("keeps explicitly marked single-column and empty rows in their card", () => {
+    const text = "| 名称 |\n| --- |\n| 郑州 |\n| |";
+    expect(splitReplyBlocks(text)).toEqual([{ kind: "table", text }]);
+  });
+
+  it("uses original CRLF offsets and keeps reference definitions and thinking blocks together", () => {
+    const rows = "| A | B |\r\n| 1 | ![plot](/w/plot.png) |";
+    const image = "![after](/w/after.png)";
+    const text = "结果\r\n\r\n" + rows + "\r\n\r\n" + image;
+    expect(splitReplyBlocks(text)).toEqual([
+      { kind: "prose", text: "结果" },
+      { kind: "table", text: rows, sourceOffset: text.indexOf(rows) },
+      { kind: "prose", text: image, sourceOffset: text.indexOf(image) },
+    ]);
+    for (const document of ["<think>\n\n" + rows + "\n\n</think>\n\n" + text, text + "\n\n[ref]: /w/map.png"]) {
+      expect(splitReplyBlocks(document)).toEqual([{ kind: "table", text: document }]);
+    }
+  });
+  it("gives bare, dividerless rows a wide table card, with their source untouched", () => {
+    const rows = "城市 | 温度\n郑州 | 20\n北京 | 16";
+    const text = "温度记录\n" + rows + "\n以上是读数。";
+    expect(isFormattedReply(text)).toBe(true);
+    expect(formattedReplyWidth(text)).toContain("chat-wide");
+    expect(splitReplyBlocks(text)).toEqual([
+      { kind: "prose", text: "温度记录" }, { kind: "table", text: rows }, { kind: "prose", text: "以上是读数。" },
+    ]);
+  });
   const table = "| Sender | Emails |\n|---|---:|\n| Acme | 4 |\n| Priya | 2 |";
 
   it("keeps a reply with no table as one prose block", () => {

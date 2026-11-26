@@ -6,6 +6,27 @@ const lines = (text: string) => text.split("\n");
 
 describe("repairMarkdownTables", () => {
   it.each([
+    ["| 城市 | 温度 |", "| 郑州 | 20 |"],
+    ["城市 | 温度", "郑州 | 20"],
+    ["| Command | Meaning |", "| `test -f` | a \\| b |"],
+  ])("infers a missing divider between consecutive rows: %s", (header, body) => {
+    const text = ["Forecast", header, body, "End."].join("\n");
+    expect(repairMarkdownTables(text)).toBe(["Forecast", "", header, "| --- | --- |", body, "", "End."].join("\n"));
+  });
+
+  it.each([
+    "| City | Temp |\n| Zhengzhou |",
+    "`literal | code\nstill | code`",
+    "    | a | b |\n    | x | y |",
+    "````md\n```\n| a | b |\n| x | y |\n````",
+    "Type `a | b`\nthen `x | y`",
+    "[Foo | Bar](https://example.com/one)\n[Baz | Boom](https://example.com/two)",
+    "![a](https://example.com/x|y)\n![b](https://example.com/b|c)\n![c](https://example.com/c|d)",
+    "a\\|b\nc\\|d",
+  ])("leaves incomplete, escaped and literal rows alone: %s", (source) => {
+    expect(repairMarkdownTables(source)).toBe(source);
+  });
+  it.each([
     "Pros | Cons\n---",
     "Example:\n\n    | A | B |\n    |---|",
     "Example:\n\n\t| A | B |\n\t|---|",

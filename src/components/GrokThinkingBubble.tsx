@@ -96,7 +96,7 @@ export function GrokThinkingBubble({
 /**
  * Utility to parse <think>...</think> or <thought>...</thought> from model text streams.
  */
-export function extractThinkingBlock(raw: string): { thought: string | null; inProgress: boolean; content: string } {
+export function extractThinkingBlock(raw: string): { thought: string | null; inProgress: boolean; content: string; originalContentOffset?: (offset: number) => number } {
   const thinkOpenIdx = raw.search(/<(?:think|thought)>/i);
   if (thinkOpenIdx === -1) {
     return { thought: null, inProgress: false, content: raw };
@@ -131,5 +131,8 @@ export function extractThinkingBlock(raw: string): { thought: string | null; inP
     thought,
     inProgress: false,
     content: combinedContent,
+    originalContentOffset: (offset) => offset < trimmedBefore.length
+      ? before.length - before.trimStart().length + offset
+      : raw.length - after.trimStart().length + offset - (trimmedBefore ? trimmedBefore.length + 2 : 0),
   };
 }

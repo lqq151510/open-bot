@@ -366,6 +366,35 @@ describe("math rendering", () => {
 });
 
 describe("repaired tables", () => {
+  it("keeps thinking and reference definitions scoped to the message, including file offsets", () => {
+    const hidden = "<think>\n\n| Hidden | File |\n| private | ![map][asset] |\n\n</think>";
+    const text = "![before](/w/before.png)\n" + hidden + "\n\n| Public | File |\n| visible | ![map][asset] |\n\n[asset]: /w/map.png";
+    const preview = vi.spyOn(AttachmentPreview, "MarkdownImagePreview");
+    try {
+      const html = renderToStaticMarkup(createElement(ChatMarkdown, {
+        text, message: { threadId: "thread", messageId: "message" },
+      }));
+      expect(html.match(/<table\b/g)).toHaveLength(1);
+      expect(preview.mock.calls.map(([props]) => props.sourceOffset)).toEqual([0, text.lastIndexOf("![map]")]);
+    } finally {
+      preview.mockRestore();
+    }
+  });
+  it("renders dividerless rows and keeps original local image offsets around and inside them", () => {
+    const text = "![before](/w/before.png)\n\n| 城市 | 照片 |\n| 郑州 | ![map](/w/map.png) |\n\n![after](/w/after.png)";
+    const preview = vi.spyOn(AttachmentPreview, "MarkdownImagePreview");
+    try {
+      const html = renderToStaticMarkup(createElement(ChatMarkdown, {
+        text, message: { threadId: "thread", messageId: "message" },
+      }));
+      expect(html.match(/<th\b/g)).toHaveLength(2);
+      expect(preview.mock.calls.map(([props]) => props.sourceOffset)).toEqual(
+        [...text.matchAll(/!\[/g)].map((match) => match.index),
+      );
+    } finally {
+      preview.mockRestore();
+    }
+  });
   it("keeps valid escaped-pipe cells and setext headings intact", () => {
     const html = renderToStaticMarkup(createElement(ChatMarkdown, {
       text: "Pros | Cons\n---\n\n| a \\| b | c |\n| --- | --- |\n| 1 | 2 |",

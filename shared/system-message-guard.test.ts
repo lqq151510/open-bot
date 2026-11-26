@@ -1,7 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { isPureLeakedSystemHarnessMessage, stripLeakedSystemHarnessMessages } from "./system-message-guard.ts";
+import { isPureLeakedSystemHarnessMessage, messageDisplayText, stripLeakedSystemHarnessMessages } from "./system-message-guard.ts";
 
 describe("system-message-guard", () => {
+  it("maps visible image positions through middle notices, orphaned tags and whitespace", () => {
+    const image = "![plot](/w/chart.png)";
+    const raw = "  " + image + "\n<SYSTEM_MESSAGE>" + image + "</SYSTEM_MESSAGE></SYSTEM_NOTIFICATION>\n" + image +
+      "\n<SYSTEM_NOTIFICATION>hidden</SYSTEM_NOTIFICATION>\n" + image + "  ";
+    const { text, originalOffset } = messageDisplayText(raw);
+    expect(text).toBe(stripLeakedSystemHarnessMessages(raw));
+    expect([...text.matchAll(/!\[/g)].map((match) => originalOffset!(match.index))).toEqual([
+      raw.indexOf(image), raw.indexOf(image, raw.indexOf("</SYSTEM_NOTIFICATION>")), raw.lastIndexOf(image),
+    ]);
+  });
+
   it("leaves ordinary conversational text alone", () => {
     const text = "Hello! Here is the summary of your task.";
     expect(stripLeakedSystemHarnessMessages(text)).toBe(text);
