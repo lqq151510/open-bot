@@ -29,7 +29,9 @@ import { SettingsPage } from "./SettingsPage";
 import { panelMemoryNotes, withMemoryNote, withoutMemoryNote, type PanelMemoryNote } from "./memory-notes";
 import type { SimplePageId } from "./page-registry";
 import { BotSwitch, buttonCls, Card, LinkRow, NoteRow, RadioRow, RowIcon, rowCls, RowText, SwitchRow, TextRow, TrashButton } from "./rows";
+import { RoutineRow } from "./RoutineRow";
 import { useMemoryDoc } from "./use-memory-doc";
+import { useRoutineChatEdit } from "./use-routine-chat-edit";
 
 type Derived = ReturnType<typeof useBotSettingsDerived>;
 
@@ -132,6 +134,7 @@ export function AppsPage({ bot, derived }: PageContext) {
 export function RoutinesPage({ bot, derived }: PageContext) {
   const { state, dispatch } = useStore();
   const [editing, setEditing] = useState<Routine | "new" | null>(null);
+  const editInChat = useRoutineChatEdit(bot, derived.botRoutines);
   return (
     <>
       <RoutineList
@@ -139,13 +142,14 @@ export function RoutinesPage({ bot, derived }: PageContext) {
         runs={state.routineRuns}
         loading={state.routinesLoadState === "loading" && derived.botRoutines.length === 0}
         error={state.routinesLoadState === "error"}
+        renderHeading={(routine) => <RoutineRow routine={routine} onEditInChat={editInChat} />}
         onOpen={setEditing}
+        onEditInChat={editInChat}
         onLogs={(routine) => dispatch({ type: "showRoutines", section: "logs", botId: bot.id, routineId: routine.id })}
-        onToggle={(routine) => dispatch({ type: "updateRoutine", routineId: routine.id, patch: { enabled: !routine.enabled } })}
       />
-      <Card>
+      {editInChat && <Card>
         <LinkRow data-panel-action="new-routine" icon={Plus} onClick={() => setEditing("new")}>{t("botPanel.routines.add")}</LinkRow>
-      </Card>
+      </Card>}
       <p className="mx-1 text-[13px] leading-normal text-ink-secondary">{t("botPanel.routines.ask", { name: bot.name })}</p>
       {editing && (
         <RoutineEditor

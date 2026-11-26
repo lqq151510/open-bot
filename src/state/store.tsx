@@ -665,8 +665,8 @@ export type Action =
   | { type: "webhookAttempted"; attempt: WebhookAttempt }
   | { type: "webhookDeleted"; webhookId: string }
   | { type: "createRoutine"; input: RoutineInput }
-  | { type: "updateRoutine"; routineId: string; patch: Partial<RoutineInput> }
-  | { type: "deleteRoutine"; routineId: string }
+  | { type: "updateRoutine"; routineId: string; patch: Partial<RoutineInput>; onError?: (error: unknown) => void; onSettled?: () => void }
+  | { type: "deleteRoutine"; routineId: string; onError?: (error: unknown) => void; onSettled?: () => void }
   | { type: "runRoutine"; routineId: string; onStarted?: (run: RoutineRun) => void; onError?: (error: unknown) => void; onSettled?: () => void }
   | { type: "cancelRoutineRun"; runId: string }
   | { type: "markRoutineRunSeen"; runId: string }
@@ -2352,10 +2352,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           break;
         case "updateRoutine":
           api(`/api/routines/${action.routineId}`, { method: "PATCH", body: JSON.stringify(action.patch) })
-            .then(({ routine }) => rawDispatch({ type: "routinePatched", routine }), showError);
+            .then(({ routine }) => rawDispatch({ type: "routinePatched", routine }), action.onError ?? showError)
+            .finally(action.onSettled);
           break;
         case "deleteRoutine":
-          api(`/api/routines/${action.routineId}`, { method: "DELETE" }).catch(showError);
+          api(`/api/routines/${action.routineId}`, { method: "DELETE" })
+            .then(() => rawDispatch({ type: "routineDeleted", routineId: action.routineId }), action.onError ?? showError)
+            .finally(action.onSettled);
           break;
         case "runRoutine":
           void waitForExecutionSettings(executionBotsBeforeAction)

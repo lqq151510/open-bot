@@ -1,10 +1,9 @@
-import { useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Calendar, ChevronRight, Clock, Slack } from "lucide-react";
 
 import { cn } from "@/lib/cn";
 import { t } from "@/lib/i18n";
 import { appendComposerDraft } from "@/lib/drafts";
-import { routineFinished, routineNextLabel } from "@/lib/routine-display";
 import { scheduleLabel } from "@/lib/schedule-label";
 import { useStore, type Bot } from "@/state/store";
 import { BotAvatar } from "../Avatar";
@@ -15,7 +14,8 @@ import type { useBotSettingsDerived } from "../bot-settings/useBotSettingsDerive
 import { BotConversations } from "./Conversations";
 import { useOpenComputer } from "./ComputerTab";
 import { VoiceChatSummary } from "./VoiceChatSummary";
-import { Switch } from "../SettingsPrimitives";
+import { RoutineRow } from "./RoutineRow";
+import { useRoutineChatEdit } from "./use-routine-chat-edit";
 import type { SimplePageId } from "./page-registry";
 import { TryAsking } from "./TryAsking";
 import { Card, LabelAction, NavRow, RowIcon, rowCls, RowText } from "./rows";
@@ -55,21 +55,49 @@ export function DetailsTab({ bot, derived, onOpen, slackUrl, linkedRoutineId }: 
 }) {
   const [hiddenSuggestions, setHiddenSuggestions] = useState<string[]>([]);
   const { items } = useChatMoreItems(bot);
-  const { dispatch } = useStore();
+  const { state, dispatch } = useStore();
   const openComputer = useOpenComputer(bot);
+  const editInChat = useRoutineChatEdit(bot, derived.botRoutines);
   const screen = [...bot.messages].reverse().find((message) => message.kind === "screen" && (message.hasImage || message.png));
   const screenSrc = screen ? screenFramePreview({ threadId: bot.threadId, messageId: screen.id }, screen.mime).src : null;
-  const routinesOn = derived.botRoutines.filter((routine) => routine.enabled).length;
-  const upcoming = [...derived.botRoutines]
+  const hasRoutines = derived.botRoutines.length > 0;
+  const routinesLoading = !hasRoutines && state.routinesLoadState === "loading";
+  const routinesLoadError = state.routinesLoadState === "error";
+  const routinesEmpty = !hasRoutines && state.routinesLoadState === "ready";
+  const now = Date.now();
+  const scheduled = derived.botRoutines.filter(({ schedule }) => schedule.type !== "once" || schedule.at > now);
+  const routinesOn = scheduled.filter((routine) => routine.enabled).length;
+  const nextExpiry = scheduled.reduce((next, { schedule }) => schedule.type === "once" ? Math.min(next, schedule.at) : next, Infinity);
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    if (!Number.isFinite(nextExpiry)) return;
+    const delay = Math.max(0, Math.min(2_147_483_647, nextExpiry - Date.now()));
+    const timer = window.setTimeout(() => setTick((value) => value + 1), delay);
+    return () => window.clearTimeout(timer);
+  }, [nextExpiry, tick]);
+  const upcoming = scheduled
     .sort((a, b) => Number(b.enabled) - Number(a.enabled) || (a.nextRunAt ?? Infinity) - (b.nextRunAt ?? Infinity) || a.name.localeCompare(b.name))
     .slice(0, 3);
   const linkedRoutine = derived.botRoutines.find((routine) => routine.id === linkedRoutineId);
-  const visibleRoutines = linkedRoutine && !upcoming.includes(linkedRoutine) ? [...upcoming.slice(0, 2), linkedRoutine] : upcoming;
+  const linkedPastRoutine = linkedRoutine && !scheduled.includes(linkedRoutine) ? linkedRoutine : undefined;
+  const focusedRoutine = useRef<string | undefined>(undefined);
+  const linkedLogsButton = useRef<HTMLButtonElement>(null);
+  const trackLinkedTitle = useCallback((title: HTMLButtonElement | null) => {
+    if (!title) return;
+    return () => {
+      if (title.ownerDocument.activeElement === title) focusedRoutine.current = linkedRoutineId;
+    };
+  }, [linkedRoutineId]);
+  useLayoutEffect(() => {
+    if (linkedPastRoutine && focusedRoutine.current === linkedPastRoutine.id) linkedLogsButton.current?.focus();
+    focusedRoutine.current = undefined;
+  });
+  const visibleRoutines = linkedRoutine && !linkedPastRoutine && !upcoming.includes(linkedRoutine) ? [...upcoming.slice(0, 2), linkedRoutine] : upcoming;
   const conversationItems = CONVERSATION_ITEMS.flatMap((key) => items.filter((item) => item.key === key));
 
   return (
     <div data-panel-tabpanel="details">
-      {derived.botRoutines.length === 0 && hiddenSuggestions.includes(bot.id) ? (
+      {routinesEmpty && hiddenSuggestions.includes(bot.id) ? (
         <div data-panel-empty="routines" className="px-3 py-7 text-center text-[13px] leading-[18px] text-ink-tertiary">
           <p>{t("botPanel.routines.empty")}</p>
           <button
@@ -81,34 +109,36 @@ export function DetailsTab({ bot, derived, onOpen, slackUrl, linkedRoutineId }: 
             {t("botPanel.routines.add")}
           </button>
         </div>
-      ) : derived.botRoutines.length > 0 ? (
-        <Card label={t("botPanel.section.upcoming")} anchor="routines">
-          {visibleRoutines.map((routine) => {
-            const finished = routineFinished(routine);
-            const next = routineNextLabel(routine);
-            const schedule = routine.enabled && !finished ? scheduleLabel(routine.schedule) : next;
-            return (
-              <div key={routine.id} data-panel-routine={routine.id} className={cn(rowCls, "min-w-0", routine.id === linkedRoutineId && "bg-ink/[0.06]")}>
-                <RowIcon icon={Clock} />
-                <div data-panel-routine-title tabIndex={-1} role="group" aria-label={`${routine.name}, ${schedule}`}
-                  className="min-w-0 flex-1 scroll-mt-12 rounded-sm focus-visible:outline-2 focus-visible:outline-focus">
-                  <span className="block truncate text-[14px] font-medium">{routine.name}</span>
-                  <span className="block truncate text-[12px] text-ink-secondary" title={next}>{schedule}</span>
-                </div>
-                {!finished && <Switch checked={routine.enabled} aria-label={t("routines.toggle", { name: routine.name })}
-                  onClick={() => dispatch({ type: "updateRoutine", routineId: routine.id, patch: { enabled: !routine.enabled } })} />}
-              </div>
-            );
-          })}
+      ) : hasRoutines || routinesLoading || routinesLoadError ? (
+        <Card label={t(hasRoutines ? "botPanel.section.upcoming" : "botSettings.simple.routines")} anchor="routines">
+          {routinesLoading && <p role="status" className="px-3 py-2 text-[13px] text-ink-secondary">{t("routines.loading")}</p>}
+          {routinesLoadError && <p role="alert" className="px-3 py-2 text-[13px] text-danger">{t("routines.loadError")}</p>}
+          {hasRoutines && !routinesLoadError && !visibleRoutines.length && <p className="px-3 py-2 text-[13px] text-ink-secondary">{t("botPanel.routines.noUpcoming")}</p>}
+          {visibleRoutines.map((routine) => <RoutineRow key={routine.id} routine={routine} onEditInChat={editInChat}
+            linked={routine.id === linkedRoutineId} titleRef={routine.id === linkedRoutineId ? trackLinkedTitle : undefined} />)}
           <NavRow
             data-panel-page="routines"
             icon={Calendar}
             title={t("botSettings.simple.routines")}
-            value={routinesOn > 0 ? t("botPanel.routinesOn", { count: routinesOn }) : t("botPanel.none")}
+            value={hasRoutines ? t(routinesOn > 0 ? "botPanel.routinesOn" : "botPanel.none", { count: routinesOn }) : undefined}
             onClick={() => onOpen("routines")}
           />
         </Card>
       ) : null}
+
+      {linkedPastRoutine && <Card label={t("routines.logs")} anchor="linked-routine">
+        <div data-panel-routine={linkedPastRoutine.id}>
+          <NavRow
+            ref={linkedLogsButton}
+            data-panel-routine-title
+            icon={Clock}
+            title={linkedPastRoutine.name}
+            hint={scheduleLabel(linkedPastRoutine.schedule)}
+            aria-label={t("routines.logsFor", { name: linkedPastRoutine.name })}
+            onClick={() => dispatch({ type: "showRoutines", section: "logs", botId: bot.id, routineId: linkedPastRoutine.id })}
+          />
+        </div>
+      </Card>}
 
       <Card label={t("botPanel.tab.computer")} anchor="computer">
         <NavRow
@@ -140,7 +170,7 @@ export function DetailsTab({ bot, derived, onOpen, slackUrl, linkedRoutineId }: 
             <RowText title={t("botPanel.suggestions.slack")} />
             <ChevronRight size={15} className="shrink-0 text-ink-tertiary" aria-hidden="true" />
           </button>}
-          {derived.botRoutines.length === 0 && <NavRow data-panel-action="suggest-routine" icon={Calendar} title={t("botPanel.routines.create")} onClick={() => {
+          {routinesEmpty && <NavRow data-panel-action="suggest-routine" icon={Calendar} title={t("botPanel.routines.create")} onClick={() => {
             appendComposerDraft(`bot:${bot.id}:${bot.threadId}`, t("botPanel.routines.suggestionPrompt"));
             requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('[data-tour="composer"] textarea')?.focus());
           }} />}

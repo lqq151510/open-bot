@@ -19,6 +19,7 @@ const fixture = vi.hoisted(() => {
     advanced: false,
     setAdvanced: (() => {}) as (enabled: boolean) => void,
     ownerOrAdmin: false as boolean | null,
+    canWrite: true as boolean | null,
     values: [] as unknown[],
     index: 0,
     own: 0,
@@ -66,6 +67,10 @@ vi.mock("@/lib/mcp-servers", async (importOriginal) => ({
   useMcpServers: () => ({ ...fixture.mcp, refresh: () => Promise.resolve(fixture.mcp.servers ?? []) }),
 }));
 vi.mock("@/lib/use-owner-or-admin", () => ({ useOwnerOrAdmin: () => fixture.ownerOrAdmin }));
+vi.mock("@/lib/cloud-guest", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/cloud-guest")>()),
+  useCanWriteIn: () => fixture.canWrite,
+}));
 vi.mock("@/lib/app-links", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/app-links")>()),
   openExternalLink: (url: string) => fixture.openExternal(url),
@@ -140,13 +145,14 @@ const { LocalComputerAutoWarning } = await import("./LocalComputerAutoWarning");
 const { ThreadModelsLine } = await import("./ThreadModelsLine");
 const { ModelSection } = await import("./bot-settings/ModelSection");
 const { RoutineList } = await import("./routines/RoutineList");
+const { RoutineRow } = await import("./bot-panel/RoutineRow");
 const { RoutineEditor } = await import("./RoutinesPage");
 const { SignedInSites } = await import("./SignedInSites");
 const { AvatarImageGenerator } = await import("./AvatarImageGenerator");
 const { AvatarFraming } = await import("./avatar-editing");
 const { MascotFaceColorPicker } = await import("./MascotFaceColorPicker");
 const { Switch } = await import("./SettingsPrimitives");
-const { getDraft } = await import("@/lib/drafts");
+const { getDraft, getDraftAttachments, getDraftChannelMode, setDraft, setDraftAttachments, setDraftChannelMode } = await import("@/lib/drafts");
 
 afterAll(() => vi.unstubAllGlobals());
 
@@ -246,13 +252,14 @@ beforeEach(() => {
   fixture.advanced = false;
   fixture.setAdvanced = vi.fn();
   fixture.ownerOrAdmin = false;
+  fixture.canWrite = true;
   fresh();
   fixture.index = 0;
   fixture.dispatch = vi.fn();
   fixture.api = vi.fn(() => Promise.resolve({}));
   fixture.saveMemory = vi.fn((_bot: unknown, path: unknown, text: unknown) => Promise.resolve({ ok: true, doc: { path, text, hash: "h2", exists: true } }));
   fixture.openExternal = vi.fn(() => Promise.resolve());
-  fixture.storeState = { settingsOpen: true, botSettingsSection: "overview", botSettingsExpandAccordion: false };
+  fixture.storeState = { settingsOpen: true, botSettingsSection: "overview", botSettingsExpandAccordion: false, routinesLoadState: "ready" };
   fixture.skills = {
     skills: [], loading: false, working: "", error: "", reviewing: null, toggle: vi.fn(() => Promise.resolve()),
     setWorking: vi.fn(), setError: vi.fn(), refresh: vi.fn(() => Promise.resolve()), putAssignments: vi.fn(() => Promise.resolve()),
@@ -679,6 +686,34 @@ describe("the Details tab", () => {
     expect(some.html.indexOf('data-panel-card="routines"')).toBeLessThan(some.html.indexOf('data-panel-card="conversations"'));
   });
 
+  it("shows routine loading and refresh errors in Details, retaining cached rows", () => {
+    const bot = makeBot();
+    fixture.storeState.routinesLoadState = "loading";
+    const loading = botTab(bot);
+    expect(loading.html).toContain('data-panel-card="routines"');
+    expect(find(loading, "role", "status").props.children).toBe("Loading routines…");
+    expect(has(loading, "data-panel-action", "suggest-routine")).toBe(false);
+    expect(rowValue(loading, "routines")).toBeUndefined();
+
+    fixture.storeState.routinesLoadState = "error";
+    const failure = botTab(bot);
+    expect(failure.html).toContain('data-panel-card="routines"');
+    expect(find(failure, "role", "alert").props.children).toContain("Couldn't refresh routines.");
+    expect(has(failure, "data-panel-action", "suggest-routine")).toBe(false);
+    expect(rowValue(failure, "routines")).toBeUndefined();
+
+    fixture.derived.botRoutines = [routine()];
+    const cached = botTab(bot);
+    expect(has(cached, "role", "alert")).toBe(true);
+    expect(cached.html).toContain("Morning brief");
+
+    fixture.storeState.routinesLoadState = "ready";
+    fixture.derived.botRoutines = [];
+    const loaded = botTab(bot);
+    expect(has(loaded, "role", "alert")).toBe(false);
+    expect(has(loaded, "data-panel-action", "suggest-routine")).toBe(true);
+  });
+
   it("only offers Slack management when a validated management address is available", () => {
     const bot = makeBot();
     expect(botTab(bot).html).not.toContain('data-panel-action="manage-slack"');
@@ -707,16 +742,66 @@ describe("the Details tab", () => {
     expect(linked.html.match(/data-panel-routine=/g)).toHaveLength(3);
   });
 
+  it("fills Upcoming with the next three routines when one-time schedules have elapsed", () => {
+    vi.useFakeTimers();
+    const now = Date.UTC(2026, 10, 26, 9);
+    vi.setSystemTime(now);
+    try {
+      fixture.derived.botRoutines = [
+        routine({ id: "due", schedule: { type: "once", at: now }, nextRunAt: now + 1 }),
+        routine({ id: "overdue", schedule: { type: "once", at: now - 1 }, nextRunAt: now - 1 }),
+        routine({ id: "later", schedule: { type: "once", at: now + 10_000 }, nextRunAt: now + 10_000 }),
+        routine({ id: "daily", nextRunAt: now - 1 }),
+        routine({ id: "paused", enabled: false }),
+      ];
+      const rendered = botTab(makeBot());
+      expect([...rendered.html.matchAll(/data-panel-routine="([^"]+)"/g)].map((match) => match[1]))
+        .toEqual(["daily", "later", "paused"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the routines page reachable when all one-time schedules have elapsed", () => {
+    fixture.derived.botRoutines = [routine({ schedule: { type: "once", at: 1 }, nextRunAt: null })];
+    const rendered = botTab(makeBot());
+    expect(rendered.html).toContain("No upcoming routines.");
+    expect(rowValue(rendered, "routines")).toBe("None");
+    expect(rendered.html).not.toContain("data-panel-routine=");
+    expect(has(rendered, "data-panel-action", "suggest-routine")).toBe(false);
+    click(find(rendered, "data-panel-page", "routines"));
+    expect(onOpen).toHaveBeenLastCalledWith("routines");
+  });
+
+  it("opens an elapsed receipt's own logs without displacing any of the three upcoming rows", () => {
+    const bot = makeBot();
+    fixture.derived.botRoutines = [
+      routine({ id: "old", schedule: { type: "once", at: 1 }, nextRunAt: 1 }),
+      routine(), routine({ id: "r2" }), routine({ id: "r3" }),
+    ];
+    const linked = capture(() => DetailsTab({ bot, derived: derived(), onOpen, linkedRoutineId: "old" }));
+    const upcoming = renderToStaticMarkup(find(linked, "anchor", "routines"));
+    expect([...upcoming.matchAll(/data-panel-routine="([^"]+)"/g)].map((match) => match[1])).toEqual(["r1", "r2", "r3"]);
+    const receipt = find(linked, "anchor", "linked-routine");
+    const target = find({ nodes: nodes(receipt.props.children) }, "data-panel-routine-title");
+    expect(renderToStaticMarkup(receipt)).toContain('data-panel-routine="old"');
+    click(target);
+    expect(fixture.dispatch).toHaveBeenCalledWith(expect.objectContaining({ type: "showRoutines", botId: bot.id, routineId: "old", section: "logs" }));
+  });
+
   it("shows routine status and dispatches the existing schedule toggle", () => {
     fixture.derived.botRoutines = [routine({ enabled: false }), routine({ id: "finished", name: "Finished", schedule: { type: "once", at: 1 }, nextRunAt: null })];
     const rendered = botTab(makeBot());
     expect(rendered.html).toContain("Morning brief");
     expect(rendered.html).toContain("Paused");
-    const toggle = rendered.nodes.find((node) => node.type === Switch && node.props["aria-label"] === "Run Morning brief on its schedule");
+    const row = ofType(rendered, RoutineRow)!;
+    fresh();
+    const renderedRow = capture(() => RoutineRow(row.props as Parameters<typeof RoutineRow>[0]));
+    const toggle = ofType(renderedRow, Switch);
     expect(toggle).toBeDefined();
     click(toggle!);
-    expect(fixture.dispatch).toHaveBeenCalledWith({ type: "updateRoutine", routineId: "r1", patch: { enabled: true } });
-    expect(rendered.nodes.some((node) => node.type === Switch && node.props["aria-label"] === "Run Finished on its schedule")).toBe(false);
+    expect(fixture.dispatch).toHaveBeenCalledWith(expect.objectContaining({ type: "updateRoutine", routineId: "r1", patch: { enabled: true } }));
+    expect(rendered.html).not.toContain("Run Finished on its schedule");
   });
 
   it("lists Find and Activity for this conversation as rows that run them, leaving Copy and Download to Share", () => {
@@ -1228,14 +1313,56 @@ describe("the drill-in pages", () => {
     const rendered = body("routines");
     const list = ofType(rendered, RoutineList)!;
     expect(list.props.routines).toBe(fixture.derived.botRoutines);
-    (list.props.onToggle as (routine: Routine) => void)(morning);
-    expect(fixture.dispatch).toHaveBeenLastCalledWith({ type: "updateRoutine", routineId: "r1", patch: { enabled: false } });
+    expect((list.props.renderHeading as (routine: Routine) => Node)(morning).type).toBe(RoutineRow);
     expect(rendered.html).toContain('aria-label="Run Morning brief on its schedule" type="button" role="switch" aria-checked="true"');
     expect(rendered.html).toContain("Or just ask Scout in chat: “every weekday at 8, send me a summary”.");
     expect(rendered.html).not.toContain("Open schedules");
     expect(has(rendered, "data-panel-action", "routine-logs")).toBe(false);
     click(find(rendered, "data-panel-action", "new-routine"));
     expect(ofType(body("routines"), RoutineEditor)!.props).toMatchObject({ lockedBotId: "scout", routine: undefined });
+  });
+
+  it("puts a named routine edit in the active conversation's draft without sending it", () => {
+    const morning = routine();
+    const bot = makeBot({ threadId: "routine-edit-task" });
+    const draftId = "bot:scout:routine-edit-task";
+    const attachment = { kind: "file" as const, id: "edit-notes", path: "/notes.txt", name: "notes.txt", size: 12 };
+    setDraft(localStorage, draftId, "Please make it shorter.");
+    setDraftAttachments(localStorage, draftId, [attachment]);
+    setDraftChannelMode(localStorage, draftId, "goal");
+    fixture.derived.botRoutines = [morning];
+    const rendered = body("routines", bot);
+    expect(rendered.html).toContain("Edit in chat");
+    const list = ofType(rendered, RoutineList)!;
+    (list.props.onOpen as (routine: Routine) => void)(morning);
+    expect(ofType(body("routines", bot), RoutineEditor)!.props.routine).toBe(morning);
+
+    const frame = vi.fn();
+    vi.stubGlobal("requestAnimationFrame", frame);
+    const edit = list.props.onEditInChat as (routine: Routine) => void;
+    edit(morning);
+    edit(morning);
+    expect(getDraft(localStorage, draftId)).toBe("Edit your routine: “Morning brief”\n\nPlease make it shorter.");
+    expect(getDraftAttachments(localStorage, draftId)).toEqual([attachment]);
+    expect(getDraftChannelMode(localStorage, draftId)).toBe("goal");
+    expect(getDraft(localStorage, "bot:scout:thread-scout")).not.toContain("Edit your routine:");
+    expect(fixture.dispatch).toHaveBeenCalledTimes(2);
+    expect(fixture.dispatch).toHaveBeenCalledWith({ type: "toggleSettings", open: false });
+    expect(frame).toHaveBeenCalledTimes(2);
+  });
+
+  it("includes the selected ID for duplicate routine names and hides chat editing without write access", () => {
+    const morning = routine();
+    const other = routine({ id: "r2" });
+    const bot = makeBot({ threadId: "duplicate-routine-edit" });
+    fixture.derived.botRoutines = [morning, other];
+    const list = ofType(body("routines", bot), RoutineList)!;
+    vi.stubGlobal("requestAnimationFrame", () => 0);
+    (list.props.onEditInChat as (routine: Routine) => void)(other);
+    expect(getDraft(localStorage, "bot:scout:duplicate-routine-edit")).toBe("Edit your routine: “Morning brief” (routine ID: r2)");
+
+    fixture.canWrite = false;
+    expect(body("routines", bot).html).not.toContain("Edit in chat");
   });
 
   it("lists what MEMORY.md remembers, forgets one line through the memory file route, and adds one", async () => {
