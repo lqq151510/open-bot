@@ -24,6 +24,7 @@ import { watchAsMade } from "./host/default-watch.ts";
 import { IMPORTED_SKILLS_DIR, readImportedSkills, storeImportedSkills, type ImportedSkillInput } from "./imported-skills.ts";
 import type { RequestAuth } from "./request-auth.ts";
 import { withCheckFields } from "./routine-load.ts";
+import { loadPageWatch, PAGE_WATCH_INTERVAL } from "./routine-page-watch.ts";
 import type { Routine, RoutineManager, RoutineRun } from "./routines.ts";
 import type { RouteContext } from "./routes/table.ts";
 import { installLibrarySkill, readLibrarySkillFile, readSkillLibraryIndex, setLibrarySkillReviewState, updateLibrarySkill, type SkillLibraryEntry } from "./skill-library.ts";
@@ -152,7 +153,10 @@ export function moveItems(deps: MoveKindsDeps, bots: ReadonlySet<string>, only?:
   const routines = deps.routines();
   for (const routine of routines?.listRoutines() ?? []) {
     if (!bots.has(routine.botId) || (only && (routine.botId !== only.id || routine.target !== "bot"))) continue;
-    add("routine", routine.id, routine.name, { def: definitionHash(routine, ROUTINE_FIELDS, deps.dataDir),
+    const pageWatch = routine.pageWatch;
+    const def = pageWatch ? hashOf([definitionHash(routine, ROUTINE_FIELDS, deps.dataDir), pageWatch.cooldownMinutes, pageWatch.sources.map((source) => source.url)])
+      : definitionHash(routine, ROUTINE_FIELDS, deps.dataDir);
+    add("routine", routine.id, routine.name, { def,
       runs: hashOf(finishedRuns(routines!, routine.id).map((run) => run.id).sort()) }, routine.botId);
   }
   if (only) {
@@ -182,9 +186,10 @@ export function automatedBot(deps: Pick<MoveKindsDeps, "routines">, botId: strin
 /** Each automation here and whether it is on, for the switch that turns on there what was on here; `bot`: that bot's
  * routines only. */
 export function automationSwitches(deps: MoveKindsDeps, bot?: string): Array<{ key: string; on: boolean }> {
-  if (bot !== undefined) return (deps.routines()?.listRoutines() ?? []).filter((routine) => routine.botId === bot && routine.target === "bot").map((routine) => ({ key: itemKey.moved("routine", routine.id), on: routine.enabled }));
+  const routineSwitch = (routine: Routine) => ({ key: itemKey.moved("routine", routine.id), on: routine.enabled && !routine.pageWatch });
+  if (bot !== undefined) return (deps.routines()?.listRoutines() ?? []).filter((routine) => routine.botId === bot && routine.target === "bot").map(routineSwitch);
   return [
-    ...(deps.routines()?.listRoutines() ?? []).map((routine) => ({ key: itemKey.moved("routine", routine.id), on: routine.enabled })),
+    ...(deps.routines()?.listRoutines() ?? []).map(routineSwitch),
     ...(deps.calls()?.list() ?? []).map((call) => ({ key: itemKey.moved("call", call.id), on: call.nextRunAt !== null })),
     ...(deps.webhooks()?.list() ?? []).map((webhook) => ({ key: itemKey.moved("webhook", webhook.id), on: webhook.enabled })),
     ...(deps.appEvents()?.list() ?? []).map((trigger) => ({ key: itemKey.moved("app-event", trigger.id), on: trigger.enabled })),
@@ -215,7 +220,7 @@ export function kindRecord(deps: MoveKindsDeps, kind: Kind, id: string): { recor
     const routines = deps.routines();
     const routine = routines?.listRoutines().find((candidate) => candidate.id === id);
     // Its switch goes along for the switch that turns on there what was on here; My Cloud takes it switched off.
-    return routine ? { record: { id, ...pick(routine, ROUTINE_FIELDS), enabled: routine.enabled }, runs: finishedRuns(routines!, id), changedAt: routine.updatedAt } : null;
+    return routine ? { record: { id, ...pick(routine, ROUTINE_FIELDS), pageWatch: routine.pageWatch, enabled: routine.enabled && !routine.pageWatch }, runs: finishedRuns(routines!, id), changedAt: routine.updatedAt } : null;
   }
   if (kind === "call") { const call = deps.calls()?.list().find((candidate) => candidate.id === id); return call ? { record: call } : null; }
   if (kind === "webhook") { const webhook = deps.webhooks()?.list().find((candidate) => candidate.id === id); return webhook ? { record: webhook } : null; }
@@ -306,6 +311,14 @@ function adoptRoutine(deps: MoveKindsDeps, raw: unknown, runs: unknown, from: st
   const parsed = routineSchema.safeParse(raw);
   if (!parsed.success) refuse(400, "send the routine as this computer holds it");
   const routine = withCheckFields(rebased({ id: parsed.data!.id, ...pick(parsed.data!, ROUTINE_FIELDS) }, from, deps.dataDir) as unknown as Routine);
+  if (parsed.data!.pageWatch !== undefined) {
+    const watch = loadPageWatch(parsed.data!.pageWatch);
+    if (!watch || routine.target !== "bot" || !routine.sourceThreadId || routine.schedule.type !== "interval" || !(routine.schedule.everyMinutes >= PAGE_WATCH_INTERVAL)) {
+      return refuse(400, "send the page watch as this computer holds it");
+    }
+    for (const source of watch.sources) delete source.pauseNoticeId;
+    routine.pageWatch = watch;
+  }
   if (!deps.store.bot(routine.botId)) refuse(409, "This routine's bot is not on My Cloud yet.");
   if (routine.target === "room-goal" && routine.groupId && !deps.store.group(routine.groupId)) refuse(409, "This routine's room is not on My Cloud yet.");
   const arriving = (Array.isArray(runs) ? runs : []).flatMap((run) => {
@@ -316,7 +329,8 @@ function adoptRoutine(deps: MoveKindsDeps, raw: unknown, runs: unknown, from: st
   routines.adopt((held) => {
     const at = held.routines.findIndex((candidate) => candidate.id === routine.id);
     const kept = at < 0 ? null : held.routines[at]!;
-    adopted = { ...routine, enabled: kept?.enabled ?? false, nextRunAt: kept?.nextRunAt ?? null, updatedAt: Date.now(), approvalCreator: kept?.approvalCreator } as Routine;
+    adopted = { ...routine, enabled: !routine.pageWatch && (kept?.enabled ?? false), nextRunAt: routine.pageWatch ? null : kept?.nextRunAt ?? null,
+      updatedAt: Date.now(), approvalCreator: kept?.approvalCreator } as Routine;
     if (kept) held.routines[at] = adopted; else held.routines.unshift(adopted);
     const have = new Set(held.runs.map((run) => run.id));
     held.runs.push(...arriving.filter((run) => !have.has(run.id)));

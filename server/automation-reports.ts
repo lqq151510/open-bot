@@ -92,6 +92,7 @@ export interface AutomationReportDeps {
   /** After a line this conversation's session did not write: it reaches the next turn. The chat is marked unread here. */
   wrote(bot: BotRecord, threadId: string): void;
   notify(kind: "done" | "question", bot: BotRecord, threadId: string, detail: string): void;
+  mayReport?(run: RoutineRun): boolean;
   /** A run that delivers to the brief completed: its answer is the brief's to read. */
   brief?(run: RoutineRun, turnId?: string): void;
   /** The language a line in this conversation is written in (server/server-lines.ts); absent, English. */
@@ -105,6 +106,7 @@ export function createAutomationReports(deps: AutomationReportDeps) {
   let flushing = false;
 
   const destination = (run: RoutineRun): { bot: BotRecord; threadId: string } | null => {
+    if (deps.mayReport?.(run) === false) return null;
     const bot = run.resultsThreadId && run.resultsThreadId !== run.threadId ? store.bot(run.botId) : undefined;
     const task = bot && !bot.hidden ? store.taskByThread(bot.id, run.resultsThreadId!) : undefined;
     return bot && task && !task.routineRunId ? { bot, threadId: task.threadId } : null;
@@ -242,7 +244,7 @@ export function createAutomationReports(deps: AutomationReportDeps) {
     flush,
     /** A run's turn ended: once the run is complete, its reply becomes one line in the chat it reports to, or nothing. */
     runSettled(run: RoutineRun, turnId?: string): void {
-      if (run.target !== "bot" || run.status !== "completed" || !run.threadId) return;
+      if (run.target !== "bot" || run.status !== "completed" || !run.threadId || deps.mayReport?.(run) === false) return;
       if (run.deliver === "brief") return deps.brief?.(run, turnId);
       const said = turnId ? store.activePath(run.threadId).findLast((message) => message.role === "bot" && message.kind === "text" && message.turnId === turnId) : replyOf(run);
       const reply = read(said);

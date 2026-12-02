@@ -1239,6 +1239,30 @@ describe("structured tool execution boundaries", () => {
     expect(f.recorder.events.filter((event) => event.type === "turn.completed")).toHaveLength(1);
   });
 
+  it.each([
+    { accepted: false, status: 502 },
+    { accepted: true, status: 413 },
+    { accepted: false, status: 200 },
+  ])("stops on HTTP $status context overflow after tool execution = $accepted", async ({ accepted, status }) => {
+    const canary = "private context echoed by the provider";
+    const failure = { error: { code: "context_length_exceeded", message: canary } };
+    const f = await fixture((_body, response, round) => {
+      if (accepted && round === 1) sse(response, [chunk({ tool_calls: [toolCall()] }, "tool_calls")]);
+      else if (status === 200) sse(response, [failure]);
+      else { response.writeHead(status, { "content-type": "application/json" }); response.end(JSON.stringify(failure)); }
+    }, "grok");
+    const transcript = [{ role: "user" as const, text: "history ".repeat(750) }];
+    await f.start({ transcript });
+    if (accepted) await f.decide();
+    expect(await f.completed()).toMatchObject({ ok: false, stopReason: "context_overflow" });
+    expect(f.requests).toHaveLength(accepted ? 2 : 1);
+    expect(f.effects()).toHaveLength(accepted ? 1 : 0);
+    expect(f.recorder.events).not.toContainEqual(expect.objectContaining({ type: "turn.retrying" }));
+    const errors = f.recorder.events.filter((event) => event.type === "runtime.error");
+    expect(errors).toEqual([expect.objectContaining({ text: expect.objectContaining({ key: "chat.notice.contextOverflow" }) })]);
+    expect(JSON.stringify(errors)).not.toContain(canary);
+  });
+
   it("resends a refused tool call after a step ran without repeating it, and ends asking only for what's left", async () => {
     const message = "Tool call validation failed: tool call validation failed: attempted to call tool 'json' which was not in request.tools";
     const f = await fixture((_body, response, round) => round === 1

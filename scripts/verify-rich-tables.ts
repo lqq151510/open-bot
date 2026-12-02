@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { launchVerificationServer, runControlOmb } from "./control-omb.ts";
 import { fixtureApi, mountPreview, parkUntilSignal, type MountedPreview } from "./testing/preview-fixture.ts";
+import { workbookFixture } from "./testing/workbook-fixture.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const fixture = await launchVerificationServer();
@@ -20,6 +21,7 @@ try {
     "sales.csv": "ID,Customer,Revenue,Notes\n" + Array.from({ length: 50_000 }, (_, i) => `${String(i).padStart(6, "0")},Customer ${i},${i + 1},${i === 49_999 ? "Final customer" : "Quarterly subscription"}`).join("\n"),
     "notes.tsv": "Name\tNotes\nAda\t\"Two lines\nhere\"\n李\tUnicode ✓",
     "broken.csv": 'Name,Value\n"unclosed,1',
+    "sales.xlsx": await workbookFixture(),
   };
   for (const [name, content] of Object.entries(files)) writeFileSync(join(workspace, name), content);
   const reply = [

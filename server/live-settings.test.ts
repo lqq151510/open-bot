@@ -2,10 +2,17 @@ import { describe, expect, it } from "vitest";
 import type { AppConfig } from "./config.ts";
 import { nestedKeyStatus } from "./key-hint.ts";
 import { LIVE_NEEDS_AZURE, LIVE_NEEDS_KEY } from "./live-call.ts";
-import { LIVE_KEY_NEEDS_ENDPOINT, liveConfigWithEnv, liveKeyTarget, liveSavePatch, usableLiveKey, type LiveConfig } from "./live-config.ts";
+import { LIVE_KEY_NEEDS_ENDPOINT, liveConfigSchema, liveConfigWithEnv, liveKeyTarget, liveSavePatch, usableLiveKey, type LiveConfig } from "./live-config.ts";
 import { LIVE_IDLE_MINUTES_DEFAULT, liveCallEndpoint, liveCallKey, liveCallSettings, liveSettingsFor, liveSettingsForClient, liveSetupProblem } from "./live-settings.ts";
 
 describe("live settings", () => {
+  it("reads old fractional speeds on the nearest quarter and preserves the supported endpoints", () => {
+    expect(liveConfigSchema.parse({ voiceSpeed: 1.17 }).voiceSpeed).toBe(1.25);
+    for (const voiceSpeed of [0.5, 2]) {
+      expect(liveSettingsFor({ live: { voiceSpeed } } as AppConfig).voiceSpeed).toBe(voiceSpeed);
+    }
+  });
+
   it("defaults to a 5 minute idle hang-up and reading typed replies, with no key", () => {
     expect(LIVE_IDLE_MINUTES_DEFAULT).toBe(5);
     expect(liveSettingsFor({} as AppConfig)).toEqual({ configured: false, voice: "", voiceSpeed: 1, voiceLanguage: "auto", readTypedReplies: true, idleMinutes: 5 });

@@ -84,6 +84,21 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it("offers a separate single-call transcript action without changing the ordinary Live choice", () => {
+  const onChoose = vi.fn(), onKeepTranscript = vi.fn();
+  let menu: ReactNode = null;
+  function Capture() {
+    menu = CallModeMenu({ id: "fixture", mode: "live", onChoose, onKeepTranscript, onClose: vi.fn() });
+    return menu;
+  }
+  renderToStaticMarkup(createElement(Capture));
+  const action = findElement(menu, (props) => props.role === "menuitem" && typeof props.children === "string" && props.children.includes("save its text"));
+  expect(action).toBeDefined();
+  action!.props.onClick?.();
+  expect(onKeepTranscript).toHaveBeenCalledOnce();
+  expect(onChoose).not.toHaveBeenCalled();
+});
+
 describe("the call button", () => {
   it("starts a Live call through the Live media, not the take-turns overlay", () => {
     setCallMode("live");

@@ -3,6 +3,8 @@ import { createPortal } from "react-dom";
 import { ArrowUpRight, CircleDot, GitCommitHorizontal, GitPullRequest, Github, Globe, Hash } from "lucide-react";
 import { t } from "@/lib/i18n";
 import { githubRefLabel, type GithubRef, type GithubRefKind } from "@/lib/github-refs";
+import { api } from "@/state/api";
+import { passivePageUrl } from "../../shared/public-page-url";
 
 export const HOVER_OPEN_DELAY_MS = 300;
 export const HOVER_CLOSE_GRACE_MS = 150;
@@ -41,7 +43,25 @@ function pathOf(url: URL): string {
   }
 }
 
-export function LinkPreviewCard({ href, github }: { href: string; github?: GithubRef | null }) {
+function usePageTitle(href: string, open: boolean) {
+  const [page, setPage] = useState<{ href: string; title: string } | null>(null);
+  useEffect(() => {
+    if (!open || page?.href === href || !URL.canParse(href)) return;
+    const url = new URL(href);
+    if (!passivePageUrl(url)) return;
+    url.hash = "";
+    const controller = new AbortController();
+    void api<{ title: string | null }>("/api/chat/link-title", {
+      method: "POST", body: JSON.stringify({ url: url.href }), signal: controller.signal, background: true,
+    }).then(({ title }) => {
+      if (!controller.signal.aborted && title) setPage({ href, title });
+    }).catch(() => {});
+    return () => controller.abort();
+  }, [href, open, page]);
+  return page?.href === href ? page.title : undefined;
+}
+
+export function LinkPreviewCard({ href, github, pageTitle }: { href: string; github?: GithubRef | null; pageTitle?: string }) {
   let url: URL | null = null;
   try {
     url = new URL(href);
@@ -54,7 +74,7 @@ export function LinkPreviewCard({ href, github }: { href: string; github?: Githu
     ? github.kind === "commit"
       ? t("links.card.commit", { id: githubRefLabel(github, false) })
       : t(github.kind === "pull" ? "links.card.pullRequest" : github.kind === "issue" ? "links.card.issue" : "links.card.reference", { id: githubRefLabel(github, false) })
-    : host;
+    : pageTitle ?? host;
   const description = github ? `${github.owner}/${github.repo}` : url ? pathOf(url) : "";
   return (
     <div className="w-[min(20rem,calc(100vw-1rem))] rounded-2xl bg-composer p-4 text-ink shadow-lg ring-1 ring-hairline/40">
@@ -78,6 +98,7 @@ export function LinkPreviewCard({ href, github }: { href: string; github?: Githu
 
 export function LinkHoverCard({ href, github, children }: { href: string; github?: GithubRef | null; children: (anchor: AnchorProps) => ReactNode }) {
   const [open, setOpen] = useState(false);
+  const pageTitle = usePageTitle(href, open && !github);
   const id = useId();
   const anchorRef = useRef<HTMLElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
@@ -121,7 +142,7 @@ export function LinkHoverCard({ href, github, children }: { href: string; github
       window.removeEventListener("scroll", close, true);
       document.removeEventListener("pointerdown", outside, true);
     };
-  }, [open]);
+  }, [open, href, pageTitle]);
 
   const anchor: AnchorProps = {
     ref: (node) => { anchorRef.current = node; },
@@ -197,7 +218,7 @@ export function LinkHoverCard({ href, github, children }: { href: string; github
           onPointerEnter={(event) => { if (event.pointerType !== "touch") clear(); }}
           onPointerLeave={(event) => { if (event.pointerType !== "touch") later(false, HOVER_CLOSE_GRACE_MS); }}
         >
-          <LinkPreviewCard href={href} github={github} />
+          <LinkPreviewCard href={href} github={github} pageTitle={pageTitle} />
         </div>,
         document.body,
       )}

@@ -6,6 +6,13 @@ export interface CatalogCard {
   categories?: string[];
 }
 
+export interface CatalogPagination {
+  items: number;
+  totalItems?: number;
+  stalled: boolean;
+  reason?: string;
+}
+
 export const INLINE_CATEGORY_COUNT = 5;
 export const CATEGORY_SECTION_COUNT = 3;
 export const CATEGORY_SECTION_SIZE = 4;

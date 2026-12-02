@@ -6,16 +6,18 @@ import { DATA_DIR } from "./config.ts";
 import type { RuntimeEvent } from "./contracts.ts";
 import { OwnedFile } from "./atomic.ts"; import { saveSoon } from "./save-batch.ts";
 import { redactSecretsInText } from "./redact.ts";
-import { activeRunsOf, nextDueOf, schedulerDueOf, wakeHoldOf } from "./routine-due.ts";
+import { activeRunsOf, hasChecks, nextDueOf, schedulerDueOf, wakeHoldOf } from "./routine-due.ts";
 import { startDueTimer, type DueTimer } from "./due-timer.ts";
 import type { GroupGoalRunStatus } from "../shared/group-goal-run.ts";
 import type { RoutineRequestOperation } from "../shared/routine-request.ts";
+import type { RoutinePageWatch } from "../shared/routine-page-watch.ts";
+import { baselinePageWatch, checkPageWatch, PAGE_WATCH_INTERRUPTED, PAGE_WATCH_INTERVAL, PAGE_WATCH_TOTAL_PAGES, PageWatchError, pageWatchCheckResult, parsePageWatch } from "./routine-page-watch.ts";
 import type { ModelSelection } from "../shared/wire.ts";
 import { intervalAllowsOccurrence, intervalHasRestrictions, isSameLocalDay, latestIntervalOccurrence } from "./routine-intervals.ts";
 import { limitResetOccurrence, mergeScheduleUpdate, nextOccurrence, RoutineScheduleError, type RoutineSchedule, type RoutineScheduleInput } from "./routine-schedules.ts";
 import { runsOnce } from "../shared/limit-reset.ts";
 import {
-  isRoutineProblemRun, type RoutineAccess, type RoutineCheck, type RoutineContextAttachment, type RoutineDelivery, type RoutineIntervalWindow, type RoutineRetryCause,
+  isRoutineProblemRun, type Routine as WireRoutine, type RoutineAccess, type RoutineCheck, type RoutineContextAttachment, type RoutineDelivery, type RoutineIntervalWindow, type RoutineRetryCause,
   type RoutineHoldCause, type RoutineRunReport, type RoutineRunStatus, type RoutineRunTrigger,
 } from "../shared/routines.ts";
 import type { PartPair, RoutinePart } from "./package-parts.ts";
@@ -31,13 +33,16 @@ import { failsLikeLastOutcome, outcomesNewestFirst } from "./routine-outcomes.ts
 import { EVENT_RETRY_WINDOW_MS, loadEventReceipts, MAX_EVENT_RECEIPTS, type EventRunReceipt } from "./routine-event-receipts.ts";
 import { attachmentPathsOf, attachmentsMalformed } from "./routine-attachments.ts";
 import { cloneRoutine, cloneRun as storedRun, loadInstalledPackage, loadRequestReceipts, loadRoutine, loadRun, publicRoutineRun as cloneRun } from "./routine-load.ts";
-import { applyHolds, holdCauses, type AppliedHolds } from "./routine-holds.ts";
+import { requireRoutineOwner, type RoutineAccountSnapshot, type RoutineTeamBinding } from "./routine-team-binding.ts";
+import { applyHolds, cancelPausedRuns, holdCauses, type AppliedHolds } from "./routine-holds.ts";
+import type { RoutineCheckResult, RoutineManagerOptions } from "./routine-manager-options.ts";
 import { sanitizeInput } from "./routine-input.ts";
-import { applyCheckResult, routineLine, runLineFields, type RoutineLineCodes, type RoutineTroubleCode } from "./routine-lines.ts";
+import { applyCheckResult, clearCheckPause, routineLine, runLineFields, type RoutineLineCodes } from "./routine-lines.ts";
 import { checkHold, CHECK_BOOT_HOLD_MS, type CheckHold } from "./routine-check-pacing.ts";
 import { resolveRoutineResultsThread, routineRunDefinition, type ResultsThreadAllocation } from "./routine-run-definition.ts";
 
 export type { RoutineContextAttachment, RoutineIntervalWindow, RoutineRunStatus, RoutineRunTrigger };
+export type { RoutineCheckResult, RoutineChecks, RoutineManagerOptions } from "./routine-manager-options.ts";
 export { intervalHasRestrictions } from "./routine-intervals.ts";
 export { nextOccurrence, RoutineScheduleError } from "./routine-schedules.ts";
 export type { RoutineIntervalSchedule, RoutineIntervalScheduleInput, RoutineSchedule, RoutineScheduleInput } from "./routine-schedules.ts";
@@ -48,42 +53,10 @@ export type RoutineTarget = "bot" | "room-goal";
 export type RoutineGoalStatus = Exclude<GroupGoalRunStatus, "working">;
 
 
-export interface Routine extends RoutineTroubleCode {
-  id: string;
-  name: string;
-  prompt: string;
-  target: RoutineTarget;
-  botId: string;
-  groupId?: string;
-  runOn: RoutineRunOn;
-  enabled: boolean;
-  schedule: RoutineSchedule;
-  durationMinutes: number;
-  timeoutMinutes?: number;
-  attachments?: RoutineContextAttachment[];
-  continuity?: boolean;
-  modelSelection?: ModelSelection;
-  overlap?: "skip" | "queue";
-  runOnStartup?: boolean;
-  checks?: RoutineCheck[];
-  access?: RoutineAccess;
-  deliver?: RoutineDelivery;
-  checkedAt?: number;
-  checkTrouble?: string;
-  wakeAt?: number;
-  skippedRuns?: number;
-  lastSkippedAt?: number;
-  failureStreak?: number;
-  weekRuns?: { ok: number; total: number };
-  warning?: string;
-  heldFor?: RoutineHoldCause;
-  sourceThreadId?: string;
-  resultsThreadId?: string;
+export interface Routine extends WireRoutine {
   installedPackage?: RoutinePackageStamp;
   approvalCreator?: string;
-  nextRunAt: number | null;
-  createdAt: number;
-  updatedAt: number;
+  checkTeamBinding?: RoutineTeamBinding;
 }
 
 export interface RoutinePackageStamp {
@@ -207,76 +180,6 @@ function routineRequestOwnerKey(owner: RoutineRequestOwner): string {
   return JSON.stringify([owner.requestId, owner.messageId, owner.botId, owner.threadId]);
 }
 
-/** What a routine's checks found: items for one AI run, a sentence while an app cannot be read, and the next time they
- * have something to do on time. */
-export interface RoutineCheckResult { run?: { prompt: string; key: string }; trouble?: string; troubleCode?: string; wakeAt?: number }
-
-export interface RoutineChecks {
-  /** Runs a routine's checks. With `hold` they may do only what needs no AI, and their items wait. */
-  check(routine: Routine, context: { manual: boolean; hold?: CheckHold }): Promise<RoutineCheckResult>;
-  /** Items handed to a run that was never queued. */
-  release(key: string): void;
-  /** A run holding checked items ended. Called again on later changes to that run. */
-  settled(run: RoutineRun): void;
-}
-
-export interface RoutineManagerOptions {
-  file?: string;
-  now?: () => number;
-  /** Every payload must be `{ kind, … }`: the server numbers and replays frames by it. */
-  emit?: (payload: Record<string, unknown>) => void;
-  botState: (botId: string) => "ready" | "busy" | "missing";
-  goalState?: (groupId: string | undefined, coordinatorBotId: string) => "ready" | "busy" | "missing";
-  createTask: (botId: string, title: string, run?: RoutineRun) => { threadId: string } | null;
-  joinConversation?: (run: RoutineRun) => string | null;
-  createGoalTask?: (groupId: string, title: string) => { threadId: string } | null;
-  isResultsThread?: (botId: string, threadId: string) => boolean;
-  resolveResultsThread?: (routine: Routine, forceNew: boolean) => { threadId: string; main?: true } | undefined;
-  eventResultsThread?: (event: { webhookId: string; webhookName: string; botId: string }) => string | undefined;
-  frozenResultsThread?: (botId: string, threadId: string) => boolean;
-  discardResultsThread?: (botId: string, threadId: string) => void;
-  startTurn: (
-    botId: string,
-    threadId: string,
-    prompt: string,
-    runOn: RoutineRunOn,
-    triggerSource: RoutineRunTrigger,
-    onDispatchError: (message: string) => void,
-  ) => Promise<void>;
-  startGoal?: (
-    groupId: string | undefined,
-    threadId: string,
-    prompt: string,
-    coordinatorBotId: string,
-    runId: string,
-    onDispatchError: (message: string) => void,
-  ) => Promise<void>;
-  interruptTurn?: (botId: string, threadId: string) => Promise<void>;
-  interruptGoal?: (
-    groupId: string | undefined,
-    threadId: string,
-    outcome?: { status: "stopped" | "limit-reached"; detail: string },
-  ) => Promise<void>;
-  onRunChanged?: (run: RoutineRun) => void;
-  onRunFailed?: (run: RoutineRun, alert?: RoutineAlert | null) => void;
-  onRunDeferred?: (run: RoutineRun, alert?: RoutineAlert) => void;
-  /** A run a restart cut off, before it starts again or fails: its old turn's work must not resume as well. */
-  onRunCut?: (run: RoutineRun) => void;
-  hasPendingDelegations?: (threadId: string) => boolean; /** Why a run that ended well in this thread must say a hand-off was refused, once; null when none was. */ refusedHandoff?: (threadId: string) => string | null;
-  /** The turn in this thread is a routine's own, not one a person started there while its run waits on teammates. */
-  routineTurn?: (threadId: string) => boolean;
-  /** When an engine's usage limit resets (epoch ms), or null while that is not known. */
-  limitResetAt?: (engine: string) => number | null;
-  /** The bot has a backup engine to continue on when its own engine's usage limit refuses a run, or it is signed out. */
-  limitBackup?: (botId: string, scope?: "engine" | "model" | "credits" | "signed-out") => boolean;
-  /** Work this thread handed to another bot is still open, so its wait is not only on the person. */
-  handedOffWorkLive?: (threadId: string) => boolean;
-  launchId?: string;
-  /** A Cloud home woken from a sleep it was stopped for (server/cloud-power.ts): not a startup, so no "run on startup". */
-  skipStartupRuns?: boolean;
-  checks?: RoutineChecks;
-}
-
 const CATCH_UP_MS = 12 * 60 * 60_000;
 const WAKE_HORIZON_MS = 60 * 60_000;
 
@@ -288,6 +191,7 @@ export class RoutineManager {
   private readonly now: () => number;
   private readonly options: RoutineManagerOptions;
   private routines: Routine[] = [];
+  private pendingPageWatches = 0;
   /** Written back unchanged on every save, so unrelated work never deletes a repairable row. */
   private unloadedRoutines: Routine[] = [];
   private runs: RoutineRun[] = [];
@@ -322,7 +226,7 @@ export class RoutineManager {
       this.routines = Array.isArray(disk.routines) ? disk.routines.flatMap((routine) => {
         const loaded = loadRoutine(routine, this.now());
         if (!loaded) {
-          console.warn(`routines: keeping ${String(routine.id)} on disk unscheduled; its schedule could not load`);
+          console.warn(`routines: keeping ${String(routine.id)} on disk unscheduled; its schedule or watch could not load`);
           this.unloadedRoutines.push(routine);
         }
         return loaded ? [loaded] : [];
@@ -386,6 +290,11 @@ export class RoutineManager {
     return this.routines.find((routine) => routine.id === id)?.approvalCreator;
   }
 
+  checkTeamBinding(id: string): RoutineTeamBinding | undefined {
+    const held = this.routines.find(r => r.id === id)?.checkTeamBinding;
+    return held && structuredClone(held);
+  }
+
   eventApprovalCreator(runId: string): string | undefined {
     return this.runs.find((run) => run.id === runId)?.approvalCreator;
   }
@@ -394,7 +303,7 @@ export class RoutineManager {
     const outcomes = outcomesNewestFirst(this.runs, routine.id);
     const success = outcomes.findIndex(run => run.status === "completed");
     const failures = success < 0 ? outcomes.length : success;
-    const { installedPackage: _installedPackage, approvalCreator: _approvalCreator, ...visible } = cloneRoutine(routine);
+    const { installedPackage: _installedPackage, approvalCreator: _approvalCreator, checkTeamBinding: _teamBinding, ...visible } = cloneRoutine(routine);
     const warning = routineHostWarning(routine), week = weekRuns(this.runs, routine.id, this.now());
     return { ...visible, ...(failures ? { failureStreak: failures } : {}), ...(week ? { weekRuns: week } : {}), ...(warning ? { warning } : {}) };
   }
@@ -512,7 +421,32 @@ export class RoutineManager {
     return cloneRun(run);
   }
 
-  create(input: RoutineInput, request?: RoutineRequestCommitFor<"create">, approvalCreator?: string): Routine {
+  create(input: RoutineInput, request?: RoutineRequestCommitFor<"create">, approvalCreator?: string, snapshot?: RoutineAccountSnapshot): Routine {
+    return this.createRoutine(input, request, approvalCreator, undefined, snapshot);
+  }
+
+  async createPageWatch(input: { botId: string; sourceThreadId: string; name: string; instructions: string; watch: unknown }, canCommit: () => boolean, approvalCreator?: string): Promise<Routine> {
+    this.assertWritable();
+    const allowed = () => !this.closing && canCommit() && this.options.pageWatch?.mayRun?.(input) !== false;
+    if (!allowed()) throw new PageWatchError("Create a page watch from your own conversation with this bot.", 403);
+    const definition = parsePageWatch(input.watch);
+    const count = this.routines.reduce((total, routine) => total + (routine.pageWatch?.sources.length ?? 0), this.pendingPageWatches);
+    if (count + definition.urls.length > PAGE_WATCH_TOTAL_PAGES) throw new PageWatchError("You can watch up to five pages across your routines.", 409);
+    this.pendingPageWatches += definition.urls.length;
+    try {
+      const assertActive = () => { if (!allowed()) throw new PageWatchError("The requesting conversation can no longer create this watch.", 403); };
+      const pageWatch = await baselinePageWatch(definition, this.now, this.options.pageWatch?.read, assertActive);
+      assertActive();
+      return this.createRoutine({
+        botId: input.botId, name: input.name, prompt: input.instructions, schedule: { type: "interval", everyMinutes: PAGE_WATCH_INTERVAL, anchorAt: this.now() },
+        resultsThreadId: input.sourceThreadId,
+      }, undefined, approvalCreator, { pageWatch, sourceThreadId: input.sourceThreadId });
+    } finally {
+      this.pendingPageWatches -= definition.urls.length;
+    }
+  }
+
+  private createRoutine(input: RoutineInput, request?: RoutineRequestCommitFor<"create">, approvalCreator?: string, watch?: { pageWatch: RoutinePageWatch; sourceThreadId: string }, snapshot?: RoutineAccountSnapshot): Routine {
     this.assertWritable();
     if (request) {
       const receipt = this.matchingRoutineRequestReceipt(request);
@@ -535,12 +469,16 @@ export class RoutineManager {
       ...clean,
       // Only a confirmed chat card supplies `request`: the calendar API cannot pick an arbitrary transcript.
       sourceThreadId: request?.threadId,
+      ...watch,
       approvalCreator,
       nextRunAt,
       createdAt: at,
       updatedAt: at,
     };
     const discardResults = this.applyResultsInput(routine, input.resultsThreadId);
+    const bound = this.options.teamChecks?.bind(routine, approvalCreator, snapshot);
+    if (snapshot) requireRoutineOwner(Boolean(bound), discardResults);
+    if (bound) Object.assign(routine, { checkTeamBinding: bound, sourceThreadId: bound.threadId, resultsThreadId: bound.threadId });
     this.commitMutation(() => {
       this.routines.unshift(routine);
       if (request) this.rememberRoutineRequest(request, routine.id, at);
@@ -556,6 +494,7 @@ export class RoutineManager {
     id: string,
     patch: Partial<RoutineInput>,
     request?: RoutineRequestCommitFor<"update" | "pause" | "resume">,
+    checkCreator?: string, snapshot?: RoutineAccountSnapshot,
   ): Routine | null {
     this.assertWritable();
     if (request) {
@@ -589,9 +528,16 @@ export class RoutineManager {
       deliver: Object.hasOwn(patch, "deliver") ? patch.deliver : routine.deliver,
     }, now);
     clean.schedule = this.timedSchedule(clean.schedule, routine.id);
+    if (routine.pageWatch && patch.enabled === true && this.options.pageWatch?.mayRun?.(routine) === false) {
+      throw new PageWatchError("Resume this watch from your own direct chat with a personal bot.", 403);
+    }
+    if (routine.pageWatch && (clean.botId !== routine.botId || clean.target !== "bot" || clean.schedule.type !== "interval" || clean.schedule.everyMinutes < PAGE_WATCH_INTERVAL || clean.checks || patch.resultsThreadId !== undefined && patch.resultsThreadId !== routine.resultsThreadId)) {
+      throw new PageWatchError("A page watch stays on this bot, checks at least fifteen minutes apart, and reports to the conversation that set it up.", 409);
+    }
     if (this.targetState(clean) === "missing") throw new Error(this.missingTargetMessage(clean.target));
     const scheduleChanged = JSON.stringify(clean.schedule) !== JSON.stringify(routine.schedule);
     const enabledChanged = clean.enabled !== routine.enabled;
+    const sourcesChanged = clean.botId !== routine.botId || JSON.stringify(clean.checks) !== JSON.stringify(routine.checks);
     if (enabledChanged && clean.enabled && clean.schedule.type === "once" && clean.schedule.at <= now) throw new RoutineScheduleError("Its time has passed. Edit it to pick a new time.");
     const nextRunAt = !clean.enabled ? null : scheduleChanged || enabledChanged
       ? this.initialOccurrence(clean.schedule, now)
@@ -602,6 +548,13 @@ export class RoutineManager {
     const destination = { ...routine, ...clean };
     if (destination.botId !== routine.botId) delete destination.resultsThreadId;
     const discardResults = this.applyResultsInput(destination, patch.resultsThreadId);
+    const previous = routine.checkTeamBinding;
+    const renewed = this.options.teamChecks?.bind(destination, checkCreator, snapshot ?? previous);
+    if (snapshot || previous && !(patch.enabled === false && Object.keys(patch).length === 1)) requireRoutineOwner(Boolean(renewed), discardResults);
+    if (previous && (destination.botId !== routine.botId || destination.resultsThreadId !== previous.threadId)) {
+      discardResults?.();
+      throw Object.assign(new Error("A private app watch stays on its original bot and in its original conversation."), { status: 409 });
+    }
     const cancelledRuns: RoutineRun[] = [];
     this.commitMutation(() => {
       Object.assign(routine, clean, {
@@ -611,21 +564,19 @@ export class RoutineManager {
         updatedAt: Math.max(now, routine.updatedAt + 1),
       });
       if (patch.enabled !== undefined) delete routine.heldFor;
+      if (renewed) {
+        Object.assign(routine, { checkTeamBinding: renewed, sourceThreadId: renewed.threadId, resultsThreadId: renewed.threadId });
+      }
+      if (sourcesChanged || (enabledChanged && clean.enabled)) clearCheckPause(routine);
       for (const key of ["continuity", "modelSelection", "overlap", "runOnStartup", "access", "deliver"] as const) if (!clean[key]) delete routine[key];
-      if (!clean.checks) for (const key of ["checks", "checkedAt", "checkTrouble", "checkTroubleCode", "wakeAt"] as const) delete routine[key];
+      if (!clean.checks && !routine.pageWatch) for (const key of ["checks", "checkedAt", "checkTrouble", "checkTroubleCode", "wakeAt"] as const) delete routine[key];
+      if (routine.pageWatch && enabledChanged && clean.enabled) {
+        for (const source of routine.pageWatch.sources) { delete source.pausedAt; delete source.blockedSince; delete source.pauseNoticeId; }
+      }
       if (Object.hasOwn(patch, "timeoutMinutes") && patch.timeoutMinutes == null) {
         delete routine.timeoutMinutes;
       }
-      if (patch.enabled === false) {
-        for (const run of this.runs) {
-          if (run.routineId !== routine.id || run.status !== "queued") continue;
-          run.status = "cancelled";
-          run.attention = undefined;
-          run.finishedAt = this.now();
-          run.error = "The routine was paused before this run started";
-          cancelledRuns.push(run);
-        }
-      }
+      if (patch.enabled === false) cancelledRuns.push(...cancelPausedRuns(this.runs, new Set([id]), now));
       if (request) this.rememberRoutineRequest(request, routine.id, now);
     }, discardResults);
     for (const run of cancelledRuns) this.emitRun(run);
@@ -709,7 +660,7 @@ export class RoutineManager {
     if (changed) this.saveLater();
   }
 
-  runNow(id: string, request?: RoutineRequestCommitFor<"run_now">): RoutineRun | null {
+  runNow(id: string, request?: RoutineRequestCommitFor<"run_now">, person?: string): RoutineRun | null {
     if (this.closing) return null;
     if (request) {
       const receipt = this.matchingRoutineRequestReceipt(request);
@@ -720,6 +671,7 @@ export class RoutineManager {
     }
     const routine = this.routines.find((r) => r.id === id);
     if (!routine) return null;
+    if (routine.checkTeamBinding) requireRoutineOwner(this.options.teamChecks?.mayTest(routine, person, request?.threadId) === true);
     let run!: RoutineRun;
     const allocations: ResultsThreadAllocation[] = [];
     const previousDestination = routine.resultsThreadId;
@@ -999,12 +951,12 @@ export class RoutineManager {
           activeMs(run, now) < run.timeoutMinutes * 60_000) continue;
         await this.stopRun(run, `Stopped after reaching the ${run.timeoutMinutes}-minute run limit`, "limit-reached");
       }
-      const isDue = (routine: Routine) => !this.closing && routine.enabled && this.targetState(routine) !== "missing" && (!routine.checks
+      const isDue = (routine: Routine) => !this.closing && routine.enabled && this.targetState(routine) !== "missing" && (!hasChecks(routine)
         ? routine.nextRunAt != null && routine.nextRunAt <= now
         : now >= this.bootedAt + CHECK_BOOT_HOLD_MS && [routine.nextRunAt, routine.wakeAt].some((at) => at != null && at <= now));
       // An unanswered wait gives way to its routine's next occurrence, which would otherwise be skipped behind it.
       for (const routine of this.routines.filter(isDue)) {
-        if (routine.checks || runsOnce(routine.schedule) || now - routine.nextRunAt! > CATCH_UP_MS) continue;
+        if (hasChecks(routine) || runsOnce(routine.schedule) || now - routine.nextRunAt! > CATCH_UP_MS) continue;
         const stale = this.runs.filter((run) => run.routineId === routine.id && supersededBy(routine.nextRunAt!, run, this.options.handedOffWorkLive));
         for (const run of stale) await this.cancelRun(run.id, ROUTINE_SUPERSEDED);
       }
@@ -1016,7 +968,7 @@ export class RoutineManager {
         this.commitMutation(() => {
           for (const routine of dueRoutines) {
             // A routine with checks never misses: however late, one check reads everything since the last.
-            if (routine.checks) {
+            if (hasChecks(routine)) {
               if (!this.checking.has(routine.id)) checks.push({ id: routine.id, hold: checkHold(this.runs, routine.id, now) });
               if (routine.nextRunAt != null && routine.nextRunAt <= now) this.advancePastOccurrence(routine, now, routine.nextRunAt);
               delete routine.wakeAt;
@@ -1074,10 +1026,12 @@ export class RoutineManager {
         const run = byId.get(id);
         if (!run || run.status !== "queued" || (run.retryAt ?? 0) > now) continue;
         const triggerSource = run.triggerSource ?? (run.manual ? "manual" : "schedule");
-        const definition = triggerSource === "schedule"
-          ? this.routines.find((routine) => routine.id === run.routineId)
-          : undefined;
-        if (definition?.schedule.type === "interval") {
+        const definition = triggerSource === "webhook" ? undefined : this.routines.find((routine) => routine.id === run.routineId);
+        if (definition?.pageWatch && this.options.pageWatch?.mayRun?.(definition) === false || !definition && run.checkKey?.startsWith("page-watch:")) {
+          await this.cancelRun(run.id, "This page watch no longer belongs to your own conversation.");
+          continue;
+        }
+        if (triggerSource === "schedule" && definition?.schedule.type === "interval") {
           const latest = latestIntervalOccurrence(definition.schedule, now);
           if (latest !== null && latest > run.scheduledFor) {
             run.scheduledFor = latest;
@@ -1095,9 +1049,13 @@ export class RoutineManager {
             continue;
           }
         }
-        const checked = triggerSource === "webhook" || run.checkKey ? undefined : this.routines.find((routine) => routine.id === run.routineId && routine.checks);
+        const checked = !run.checkKey && definition && hasChecks(definition) ? definition : undefined;
         if (checked) {
           this.runChecks(checked.id, checkHold(this.runs, checked.id, now, run.id), run.id).catch((error) => console.error(`routines: the checks of ${checked.id} failed`, error));
+          continue;
+        }
+        if (run.checkKey && definition?.checkTeamBinding && !this.options.teamChecks?.mayDispatch(definition, run)) {
+          this.failRun(run, "This checked run no longer has its original private connection or conversation.");
           continue;
         }
         const sameRoutineWorking = triggerSource === "schedule" && this.runs.some(other =>
@@ -1183,34 +1141,71 @@ export class RoutineManager {
   /** Runs a routine's checks: what needs the AI becomes one run, or fills `manual`, the queued run the person started.
    * Nothing new leaves no run behind a scheduled check, and a quiet completed one behind a manual check. */
   private async runChecks(routineId: string, hold: CheckHold | undefined, manual?: string): Promise<void> {
-    const hook = this.options.checks, key = manual ?? routineId, routine = this.routines.find((candidate) => candidate.id === routineId);
-    if (this.closing || !hook || !routine || this.checking.has(key)) return;
+    const hook = this.options.checks, routine = this.routines.find((candidate) => candidate.id === routineId);
+    if (this.closing || !routine || (!hook && !routine.pageWatch)) return;
+    const key = routine.pageWatch ? routineId : manual ?? routineId;
+    if (this.checking.has(key)) return;
     const revision = routine.updatedAt;
     this.checking.add(key);
-    let result: RoutineCheckResult;
+    let result: RoutineCheckResult | undefined;
+    let page: Awaited<ReturnType<typeof checkPageWatch>> | undefined;
+    const pageAllowed = () => this.options.pageWatch?.mayRun?.(routine) !== false;
+    const assertPageActive = () => {
+      if (this.closing || !this.routines.includes(routine) || routine.updatedAt !== revision || !pageAllowed() ||
+        (manual === undefined ? !routine.enabled : !this.runs.some((run) => run.id === manual && run.status === "queued"))) throw PAGE_WATCH_INTERRUPTED;
+    };
     try {
-      result = await hook.check(cloneRoutine(routine), { manual: manual !== undefined, ...(hold ? { hold } : {}) });
+      if (routine.pageWatch && pageAllowed()) {
+        page = await checkPageWatch(routine.pageWatch, this.now(), hold !== undefined, this.options.pageWatch?.read, assertPageActive);
+        result = pageWatchCheckResult(routine.prompt, page);
+      } else if (routine.pageWatch) {
+        result = { trouble: "This page watch no longer belongs to your own conversation." };
+      } else {
+        result = await hook!.check(cloneRoutine(routine), { manual: manual !== undefined, ...(hold ? { hold } : {}) });
+      }
     } catch (error) {
-      console.error(`routines: the checks of ${routineId} failed`, error);
-      result = { trouble: routineLine("routines.server.checksFailed"), troubleCode: "routines.server.checksFailed" };
+      if (error !== PAGE_WATCH_INTERRUPTED) {
+        console.error(`routines: the checks of ${routineId} failed`, error);
+        result = { trouble: routineLine("routines.server.checksFailed"), troubleCode: "routines.server.checksFailed",
+          appRead: "unknown" };
+      }
     } finally {
       this.checking.delete(key);
     }
     const current = this.routines.find((candidate) => candidate.id === routineId);
     const queued = manual === undefined ? undefined : this.runs.find((run) => run.id === manual && run.status === "queued");
-    if (this.closing || !current?.checks || (manual === undefined ? !current.enabled : !queued)) {
-      if (result.run) hook.release(result.run.key);
+    if (this.closing || !current || !hasChecks(current) || (manual === undefined ? !current.enabled : !queued)) {
+      if (result?.run && !routine.pageWatch) hook?.release(result.run.key);
       return;
     }
-    if (current.updatedAt !== revision) {
-      if (result.run) hook.release(result.run.key);
+    if (current.updatedAt !== revision || (routine.pageWatch && current !== routine)) {
+      if (result?.run && !routine.pageWatch) hook?.release(result.run.key);
       return this.runChecks(routineId, hold, manual);
+    }
+    const ownerLost = Boolean(current.pageWatch) && !pageAllowed();
+    if (ownerLost) {
+      page = undefined;
+      result = { trouble: "This page watch no longer belongs to your own conversation." };
+    }
+    if (!result) return;
+    if (result.appRead === "setup-incomplete" && !result.trouble) {
+      const troubleCode = "routines.server.checkSetupIncomplete";
+      result = { ...result, trouble: routineLine(troubleCode), troubleCode };
     }
     const allocations: ResultsThreadAllocation[] = [];
     let run: RoutineRun | undefined;
+    let checkPaused = false;
+    let cancelled: RoutineRun[] = [];
     try {
       this.commitMutation(() => {
-        applyCheckResult(current, result, this.now());
+        checkPaused = applyCheckResult(current, result, this.now());
+        if (checkPaused) cancelled = cancelPausedRuns(this.runs, new Set([routineId]), this.now(), queued);
+        if (page) current.pageWatch = page.watch;
+        if (ownerLost || page?.allPaused) {
+          current.enabled = false;
+          current.nextRunAt = null;
+          current.updatedAt = Math.max(this.now(), current.updatedAt + 1);
+        }
         if (result.run) {
           run = queued ?? this.newRun(current, this.now(), false, allocations);
           if (queued) Object.assign(run, routineRunDefinition(current), {
@@ -1219,16 +1214,22 @@ export class RoutineManager {
           });
           if (run.timeoutMinutes === undefined) delete run.timeoutMinutes;
           Object.assign(run, { prompt: result.run.prompt, checkKey: result.run.key });
-        } else if (queued && !result.trouble) {
+        } else if (queued && !result.trouble && !checkPaused) {
           Object.assign(queued, { status: "completed", output: routineLine("routines.server.nothingNew"), outputCode: "routines.server.nothingNew", report: { state: "quiet" }, finishedAt: this.now() } satisfies Partial<RoutineRun>);
         }
       }, () => this.discardResultsThreads(allocations));
     } catch (error) {
-      if (result.run) hook.release(result.run.key);
+      if (result.run && !routine.pageWatch) hook?.release(result.run.key);
       return console.error(`routines: could not save the checks of ${routineId}`, error);
     }
     this.emitRoutine(current);
-    if (queued && !result.run && result.trouble) this.failRun(queued, result.trouble);
+    if (checkPaused) {
+      for (const stopped of cancelled) this.emitRun(stopped);
+      try { this.options.onCheckPaused?.(cloneRoutine(current)); }
+      catch { console.warn("routines: could not notify the owner of a paused connected-app check"); }
+    }
+    if (page?.paused.length && pageAllowed()) this.options.pageWatch?.notice?.(cloneRoutine(current));
+    if (queued && !result.run && (checkPaused || result.trouble)) this.failRun(queued, (checkPaused ? current.checkTrouble : result.trouble)!);
     else if (run ?? queued) this.emitRun((run ?? queued)!);
     if (run) queueMicrotask(() => this.tickInBackground());
   }
@@ -1464,7 +1465,7 @@ export class RoutineManager {
   private emitRun(run: RoutineRun) {
     this.timer?.poke(); this.options.emit?.({ kind: "routine.run", run: cloneRun(run) });
     this.notifyRunChanged(run);
-    if (run.checkKey && !["queued", "running", "waiting"].includes(run.status)) this.options.checks?.settled(cloneRun(run));
+    if (run.checkKey && !run.checkKey.startsWith("page-watch:") && !["queued", "running", "waiting"].includes(run.status)) this.options.checks?.settled(cloneRun(run));
     if (run.status === "completed" || run.status === "failed") {
       const routine = this.routines.find(candidate => candidate.id === run.routineId);
       if (routine) this.emitRoutine(routine);

@@ -783,7 +783,7 @@ describe("agents-proxy MCP surface", () => {
     expect(create.inputSchema.required).toEqual(["action"]);
     expect(create.inputSchema.properties.action.enum).toEqual(["create", "update", "pause", "resume", "run_now"]);
     expect(Object.keys(create.inputSchema.properties)).not.toContain("changes");
-    expect(create.inputSchema.properties.when.enum).toEqual(["schedule", "app_event", "webhook", "limit_reset"]);
+    expect(create.inputSchema.properties.when.enum).toEqual(["schedule", "app_event", "webhook", "limit_reset", "page_watch"]);
     expect(create.inputSchema.properties.repeat.enum).toEqual(["once", "every_reset"]);
     const schedule = create.inputSchema.properties.schedule;
     expect(JSON.stringify(create.inputSchema)).not.toMatch(/"oneOf"|"anyOf"|"allOf"|"const"/);
@@ -793,8 +793,13 @@ describe("agents-proxy MCP surface", () => {
     expect(schedule.properties.expression.description).toContain("0 9 L * *");
     expect(schedule.properties.expression.description).toContain("MON#2");
     expect(schedule.properties.timeZone.description).toContain("IANA");
-    expect(create.description).toContain("never ask for confirmation first");
-    expect(fullInputSchema("trigger")).toMatchObject({ properties: { timeout_minutes: { minimum: 5, maximum: 240 }, schedule: { properties: { every_minutes: { minimum: 5, maximum: 1_440 } } } } });
+    expect(create.description).toContain("in this turn without a confirmation");
+    expect(create.inputSchema.properties.page_urls).toMatchObject({ type: "array", maxItems: 3, items: { type: "string" } });
+    expect(create.inputSchema.properties.cooldown_minutes).toMatchObject({ type: "integer", maximum: 10_080 });
+    expect(fullInputSchema("trigger")).toMatchObject({ properties: {
+      page_urls: { minItems: 1, maxItems: 3 }, cooldown_minutes: { minimum: 0, maximum: 10_080 },
+      timeout_minutes: { minimum: 5, maximum: 240 }, schedule: { properties: { every_minutes: { minimum: 5, maximum: 1_440 } } },
+    } });
     expect(schedule.properties.weekdays.items.enum).toEqual([
       "monday",
       "tuesday",
@@ -816,7 +821,7 @@ describe("agents-proxy MCP surface", () => {
     expect(schedule.properties.every_day.type).toBe("boolean");
     expect(schedule.properties.all_day.type).toBe("boolean");
     expect(schedule.properties.never_ends.type).toBe("boolean");
-    expect(create.description).toContain("Edit, Pause and Undo");
+    expect(create.description).toContain("page_watch watches public page text in the person’s own chat");
   });
 
   it("list_bots renders the roster and authenticates with the shared token", async () => {

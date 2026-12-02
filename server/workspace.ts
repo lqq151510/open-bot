@@ -209,7 +209,7 @@ function indexWrittenMemoryFile(botId: string, relativePath: string): void {
   try {
     const path = join(workspaceDir(botId), relativePath);
     const stat = statSync(path);
-    indexMemoryFile(botId, relativePath, searchableMemoryText(relativePath, readMemoryText(path)), { mtimeMs: stat.mtimeMs, bytes: stat.size });
+    indexMemoryFile(botId, relativePath, searchableMemoryText(relativePath, readMemoryText(path), memoryLogRooms(botId)), { mtimeMs: stat.mtimeMs, bytes: stat.size });
   } catch {
   }
 }
@@ -232,30 +232,69 @@ export function memoryFilesOnDisk(botId: string): Array<{ path: string; mtimeMs:
 }
 
 const memoryIndexDates = new Map<string, string>();
+const indexedLogRooms = new Map<string, string>();
+type LogRooms = ReadonlyMap<string, string> | undefined;
+let memoryLogRooms: (botId: string) => LogRooms = () => undefined;
 
-function searchableMemoryText(path: string, text: string): string {
+export function setMemoryLogRooms(rooms: (botId: string) => LogRooms): void {
+  memoryLogRooms = rooms;
+}
+
+export function visibleMemoryLog(text: string, rooms: LogRooms): string {
+  if (!rooms) return text;
+  const shown: string[] = [];
+  let visible = true;
+  for (const line of text.split("\n")) {
+    const entry = /^(- \d{2}:\d{2} · )/.exec(line);
+    if (entry) {
+      visible = true;
+      const source = line.slice(entry[0].length);
+      if (source.startsWith("from room ")) visible = false; // A legacy name alone cannot prove which room wrote it.
+      if (source.startsWith("from room-id ")) {
+        const match = /^from room-id ([\w-]+) · /.exec(source);
+        const name = match ? rooms.get(match[1]!) : undefined;
+        visible = Boolean(name);
+        if (match && name) {
+          const label = cleanSource(memorySourceLabel({ room: { name }, threadId: "" }));
+          shown.push(`${entry[0]}from ${label}${SEP}${source.slice(match[0].length)}`);
+        }
+        continue;
+      }
+    }
+    if (visible) shown.push(line);
+  }
+  return shown.join("\n");
+}
+
+function searchableMemoryText(path: string, text: string, rooms: LogRooms): string {
   if (path === "MEMORY.md" && isMemorySeed(text)) return "";
-  if (path === "memory/archive.md" || path.startsWith(`memory/${MEMORY_LOG_DIR}/`)) return text;
+  if (path.startsWith(`memory/${MEMORY_LOG_DIR}/`)) return visibleMemoryLog(text, rooms);
+  if (path === "memory/archive.md") return text;
   return withoutSuperseded(withoutExpired(text, memoryDate()).text);
 }
 
 export function syncMemoryIndex(botId: string): void {
   const today = memoryDate();
   const dateChanged = memoryIndexDates.get(botId) !== today;
+  const rooms = memoryLogRooms(botId), roomVersion = rooms ? JSON.stringify([...rooms]) : "";
+  const roomChange = indexedLogRooms.get(botId) !== roomVersion;
   const onDisk = memoryFilesOnDisk(botId);
   const indexed = new Map(indexedMemoryFiles(botId).map((file) => [file.path, file]));
   for (const file of onDisk) {
     const known = indexed.get(file.path);
     indexed.delete(file.path);
-    if (!dateChanged && known && known.bytes === file.bytes && known.mtimeMs === Math.trunc(file.mtimeMs)) continue;
+    const logScopeChanged = roomChange && file.path.startsWith(`memory/${MEMORY_LOG_DIR}/`);
+    if (!dateChanged && !logScopeChanged && known && known.bytes === file.bytes && known.mtimeMs === Math.trunc(file.mtimeMs)) continue;
     try {
       const text = readMemoryText(join(workspaceDir(botId), file.path));
-      indexMemoryFile(botId, file.path, searchableMemoryText(file.path, text), file);
+      indexMemoryFile(botId, file.path, searchableMemoryText(file.path, text, rooms), file);
     } catch {
+      if (logScopeChanged) removeMemoryFile(botId, file.path);
     }
   }
   for (const gone of indexed.keys()) removeMemoryFile(botId, gone);
   memoryIndexDates.set(botId, today);
+  indexedLogRooms.set(botId, roomVersion);
 }
 
 export function searchMemoryFiles(botId: string, query: string, limit = 12, mode: SearchMode = "all"): MemoryHit[] {
@@ -454,7 +493,7 @@ export function memoryLogPath(now: Date = new Date()): string {
   return `memory/${MEMORY_LOG_DIR}/${memoryDate(now)}.md`;
 }
 
-export function appendMemoryLog(botId: string, text: string, opts: MemoryUpdateOptions = {}): MemoryLogResult {
+export function appendMemoryLog(botId: string, text: string, opts: MemoryUpdateOptions & { roomId?: string } = {}): MemoryLogResult {
   if (typeof text !== "string" || !text.trim()) {
     return { ok: false, code: "invalid", error: "memory_log needs the text of what happened." };
   }
@@ -462,7 +501,8 @@ export function appendMemoryLog(botId: string, text: string, opts: MemoryUpdateO
   if (screen) return { ok: false, code: "invalid", error: screen };
   const now = opts.now ?? new Date();
   const pad = (n: number) => String(n).padStart(2, "0");
-  const source = cleanSource(opts.source);
+  const rooms = opts.roomId ? memoryLogRooms(botId) : undefined;
+  const source = opts.roomId && rooms ? `room-id ${opts.roomId}` : cleanSource(opts.source);
   const line = `- ${pad(now.getHours())}:${pad(now.getMinutes())}${SEP}${source ? `from ${source}${SEP}` : ""}${normaliseEntryText(redactSecretsInText(text))}`;
   const dir = join(ensureWorkspace(botId), "memory", MEMORY_LOG_DIR);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -475,7 +515,7 @@ export function appendMemoryLog(botId: string, text: string, opts: MemoryUpdateO
   }
   writeFileAtomic(path, `${current}${current && !current.endsWith("\n") ? "\n" : ""}${line}\n`, { mode: 0o600 });
   indexWrittenMemoryFile(botId, relativePath);
-  return { ok: true, file: relativePath, line };
+  return { ok: true, file: relativePath, line: visibleMemoryLog(line, rooms) };
 }
 
 export function writeMemoryLog(botId: string, name: string, text: string): void {
@@ -524,11 +564,12 @@ function recentLogLines(text: string): { shown: string; dropped: number } | null
 /** Today and yesterday only, a few lines each. Older logs stay on disk. */
 export function recentMemoryLogExcerpt(botId: string, now: Date = new Date()): string {
   const blocks: string[] = [];
+  const rooms = memoryLogRooms(botId);
   for (const offset of [0, -1]) {
     const day = calendarDay(now, offset);
     const name = memoryDate(day);
     const raw = readMemoryLog(botId, `${name}.md`);
-    const kept = raw ? recentLogLines(raw) : null;
+    const kept = raw ? recentLogLines(visibleMemoryLog(raw, rooms)) : null;
     if (!kept) continue;
     const label = offset === 0 ? "Today" : "Yesterday";
     const keptLines = kept.shown.split("\n").length;

@@ -1,14 +1,13 @@
 import { useState } from "react";
 
-import { LIVE_VOICE_OPTIONS } from "../../../shared/live-call";
+import { LiveVoicePicker } from "../LiveVoicePicker";
 import type { LiveSettings } from "../../../shared/wire";
 import { t } from "@/lib/i18n";
-import { setLivePlaybackRate } from "@/lib/live-call-media";
 import { api, useStore } from "@/state/store";
 import { Select } from "../Select";
 import { Card } from "./rows";
 
-const SPEEDS = [0.75, 1, 1.25, 1.5];
+import { LiveSpeedSlider } from "../LiveSpeedSlider";
 
 export function VoiceChatSummary() {
   const { state, dispatch } = useStore();
@@ -29,7 +28,6 @@ export function VoiceChatSummary() {
     try {
       const body = await api<{ live: LiveSettings }>("/api/live/settings", { method: "PATCH", body: JSON.stringify(patch) });
       if (state.config) dispatch({ type: "configStatus", config: { ...state.config, live: body.live } });
-      if (patch.voiceSpeed !== undefined) setLivePlaybackRate(body.live.voiceSpeed);
     } catch (saveError) {
       setError(saveError instanceof Error ? saveError.message : String(saveError));
     } finally {
@@ -40,17 +38,12 @@ export function VoiceChatSummary() {
   return (
     <Card label={t("call.live.voiceChat")} anchor="voice-chat">
       <div className="px-3.5">
-        <label className="flex min-h-[42px] items-center justify-between gap-3 border-b border-ink/[0.05] text-[14px] font-medium text-ink">
-          <span>{t("call.live.voice")}</span>
-          <Select size="sm" className="max-w-[58%]" value={live.voice || "marin"} disabled={saving} aria-label={t("call.live.voice")} onChange={(event) => void save({ voice: event.target.value })}>
-            {LIVE_VOICE_OPTIONS.map((option) => <option key={option.id} value={option.id}>{option.label}</option>)}
-          </Select>
-        </label>
+        <div className="border-b border-ink/[0.05] py-1">
+          <LiveVoicePicker value={live.voice} disabled={saving} onSelect={(voice) => void save({ voice })} />
+        </div>
         <label className="flex min-h-[42px] items-center justify-between gap-3 border-b border-ink/[0.05] text-[14px] font-medium text-ink">
           <span>{t("call.live.speed")}</span>
-          <Select size="sm" className="max-w-[58%]" value={live.voiceSpeed} disabled={saving} aria-label={t("call.live.speed")} onChange={(event) => void save({ voiceSpeed: Number(event.target.value) })}>
-            {SPEEDS.map((speed) => <option key={speed} value={speed}>{speed}x</option>)}
-          </Select>
+          <LiveSpeedSlider value={live.voiceSpeed} disabled={saving} onCommit={(voiceSpeed) => void save({ voiceSpeed })} />
         </label>
         <label className="flex min-h-[42px] items-center justify-between gap-3 py-1 text-[14px] font-medium text-ink">
           <span>{t("call.live.language")}</span>

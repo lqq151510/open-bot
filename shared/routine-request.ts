@@ -6,6 +6,7 @@
 
 import type { LimitResetRepeat } from "./limit-reset.ts";
 import type { RoutineCronSchedule } from "./routine-schedule.ts";
+import type { RoutineAccess, RoutineCheck, RoutineDelivery } from "./routines.ts";
 
 export type RoutineRequestRunOn = "maus" | "cloud";
 
@@ -49,6 +50,7 @@ export type RoutineRequestScheduleChanges =
 export interface RoutineRequestDefinition {
   name: string;
   instructions: string;
+  checks?: RoutineCheck[];
   schedule: RoutineRequestSchedule;
   runOn: RoutineRequestRunOn;
   /** Calendar/display length only: it does not stop an active run. */
@@ -93,6 +95,8 @@ export type RoutineRequestOperation =
  * can put it back. Room goals keep their room; attachments are not kept, so
  * a routine that has any is not offered an Undo for its update or delete. */
 export interface RoutineRequestSnapshot extends RoutineRequestDefinition {
+  access?: RoutineAccess;
+  deliver?: RoutineDelivery;
   enabled: boolean;
   target?: "room-goal";
   groupId?: string;

@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { DATA_DIR } from "./config.ts";
-import { closeMessageDb,
+import { callTranscriptPage, findCallTranscriptPages, saveCallTranscriptPage, threadRowsFrom, importThread, closeMessageDb,
   deleteThread,
   deleteThreads,
   indexMemoryFile,
@@ -30,8 +30,10 @@ import { closeMessageDb,
   searchMessages,
   setActiveLeaf,
   updateMessage, describeMissingFts5 } from "./message-db.ts";
+import { formatQuestionAnswers } from "../shared/ask-question.ts";
 import type { NotificationLogEntry } from "../shared/notification.ts";
 import { withPeerProvenance } from "./peer-provenance.ts";
+import { redactBotAuthored } from "./message-redaction.ts";
 import { Store, type Message } from "./store.ts";
 import type { ModelSelection } from "./contracts.ts";
 
@@ -63,6 +65,24 @@ describe("message-db", () => {
     const thread = readThread("t1", legacy("t1"));
     expect(thread.messages.map((m) => m.text)).toEqual(["hello, edited", "world"]);
     expect(thread.activeLeafId).toBe("m2");
+  });
+
+  it("keeps private call pages out of copied chat rows, FTS and memory; deleting the chat deletes its pages", () => {
+    insertMessage("source", msg("ordinary", "ordinary line"));
+    saveCallTranscriptPage("source", "call1", "PrivateHarbor");
+    expect(threadRowsFrom("source", 0, { limit: 10 }).map((row) => row.message.id)).toEqual(["ordinary"]);
+    expect(searchMessages("PrivateHarbor")).toEqual([]);
+    expect(recallMessages("PrivateHarbor", ["source"])).toEqual([]);
+    expect(recallMemory("PrivateHarbor", "bot1")).toEqual([]);
+    closeMessageDb();
+    expect(callTranscriptPage("source", "call1", 1)).toMatchObject({ page: 1, pages: 1, text: "PrivateHarbor" });
+    const copiedCall: Message = { id: "record", kind: "call", role: "bot", at: 1, call: { callId: "call1", botId: "b",
+      seconds: 30, startedAt: 1, endedAt: 30_001, client: "web", endReason: "hung-up", transcriptKept: true } };
+    importThread("copy", [copiedCall], "record");
+    expect(callTranscriptPage("copy", "call1", 1)).toBeUndefined();
+    expect(readThread("copy", legacy("copy")).messages[0]?.call).not.toHaveProperty("transcriptKept");
+    deleteThread("source");
+    expect(callTranscriptPage("source", "call1", 1)).toBeUndefined();
   });
 
   it("lists the live pages, newest first, up to the limit", () => {
@@ -222,6 +242,137 @@ describe("message-db", () => {
     expect(recallMessages("broken links", ["own-a"])).toHaveLength(1);
     deleteThread("own-a");
     expect(recallMessages("audit", ["own-a", "own-b"])).toEqual([]);
+  });
+
+  it("finds short CJK terms in past chat text within the requested threads and time range", () => {
+    insertMessage("own", msg("zh", "摘要".repeat(70) + "已经确认预算和排期", { at: 20 }));
+    insertMessage("own", msg("ja", "明日の会議でメモを確認する audit", { at: 30 }));
+    insertMessage("own", msg("ko", "오늘회의자료를보냈어요", { at: 40 }));
+    insertMessage("own", msg("no-audit", "前回の会議メモも添付した", { at: 50 }));
+    insertMessage("other", msg("private", "你还可以查看秘密预算", { at: 60 }));
+    insertMessage("own", { ...msg("tool", "预算已保存", { at: 70 }), kind: "activity" });
+
+    expect(recallMessages("预算", ["own"])).toEqual([
+      expect.objectContaining({ messageId: "zh", snippet: expect.stringContaining("[预算]") }),
+    ]);
+    expect(recallMessages("会", ["own"], 10, { since: 35 }).map((hit) => hit.messageId)).toEqual(["no-audit"]);
+    expect(recallMessages("メモ audit", ["own"]).map((hit) => hit.messageId)).toEqual(["ja"]);
+    expect(recallMessages("회의", ["own"])[0]).toMatchObject({ messageId: "ko", snippet: expect.stringContaining("[회의]") });
+    expect(recallMessages("预算 排期", ["own"])[0]?.messageId).toBe("zh");
+    expect(recallMessages("预算 audit", ["own"])).toEqual([]);
+    expect(recallMessages("预算", ["own"], 10, undefined, "any")).toEqual([]);
+  });
+
+  it("finds unspaced CJK words and keeps punctuation, thread and time boundaries in an explicit search", () => {
+    insertMessage("own", msg("zh", "明天下午到图书馆讨论第2季度的预算2026，继续OpenBot项目2.0版 audit", { at: 20 }));
+    insertMessage("own", msg("ja", "明日は京都駅で集合してスケジュールを確認します。ジョン・スミスも参加します。", { at: 30 }));
+    insertMessage("own", msg("other-name", "スミスがジョンに会った", { at: 35 }));
+    insertMessage("own", msg("ko", "내일도서관에서만나요", { at: 40 }));
+    insertMessage("own", msg("old", "上次我们也在图书馆讨论预算 audit", { at: 10 }));
+    insertMessage("other", msg("private", "图书馆的秘密预算 audit", { at: 25 }));
+    const find = (query: string) => recallMessages(query, ["own"], 10, { since: 15 });
+    for (const [query, id] of [["图书馆，预算。", "zh"], ["「京都駅」", "ja"], ["スケジュール", "ja"], ["도서관?", "ko"], ["第2季度", "zh"]]) {
+      expect(find(query).map((hit) => hit.messageId)).toEqual([id]);
+    }
+    expect(find("图书馆，audit")[0]?.snippet).toContain("[图书馆]");
+    expect(find("「openbot项目」")[0]?.snippet).toContain("[OpenBot项目]");
+    expect(find("「预算2026」")[0]?.snippet).toContain("[预算2026]");
+    expect(find("预算2026。")[0]?.snippet).toContain("[预算2026]");
+    expect(find("2.0版")[0]?.snippet).toContain("[2.0版]");
+    expect(find("ジョン・スミス").map((hit) => hit.messageId)).toEqual(["ja"]);
+    expect(find("京都駅，audit")).toEqual([]);
+    expect(find("图书馆，aud")).toEqual([]);
+    expect(find("预算。")).toHaveLength(1);
+    expect(find("……")).toEqual([]);
+  });
+
+  it("finds punctuated CJK terms in a saved call only in its own conversation", () => {
+    saveCallTranscriptPage("own", "call", "中午到图书馆检查OpenBot项目。");
+    expect(findCallTranscriptPages("own", "图书馆，openbot项目。", 5)).toHaveLength(1);
+    expect(findCallTranscriptPages("other", "图书馆，openbot项目。", 5)).toEqual([]);
+    expect(findCallTranscriptPages("own", '""', 5)).toEqual([]);
+    expect(findCallTranscriptPages("own", "。", 5)).toEqual([]);
+    expect(findCallTranscriptPages("own", "", 5, { since: 0 })).toHaveLength(1);
+  });
+
+  it("only recalls confirmed choices from settled, ordinary question cards", () => {
+    const questions = [
+      { question: "Which platforms ship first?", multiSelect: true, options: [
+        { label: "Desktop", description: "Ship the offline build before Friday." }, { label: "Mobile" },
+        { label: "Web", description: "Hold until next month." },
+      ] },
+      { question: "Any extra note?", options: [{ label: "None" }] },
+    ];
+    const card: NonNullable<Message["card"]> = {
+      title: "Question", subtitle: "Which platform?", options: [], requestType: "question", answered: "answer",
+      questionRequest: { version: 1, questions },
+      answeredText: formatQuestionAnswers(questions, [["Desktop", "Mobile"], ["freeform fixture answer"]]),
+    };
+    insertMessage("own", msg("choice", "", { role: "bot", kind: "options", at: 20, card }));
+    insertMessage("own", msg("text", "Regular chat", { at: 15 }));
+    insertMessage("other", msg("foreign-choice", "", { role: "bot", kind: "options", at: 99, card }));
+    insertMessage("own", msg("approval", "", { role: "bot", kind: "options", at: 30, card: { ...card, requestType: "permission" } }));
+    insertMessage("own", msg("unanswered", "", { role: "bot", kind: "options", at: 31, card: { ...card, answered: undefined } }));
+    insertMessage("own", msg("secret", "", { role: "bot", kind: "secret", at: 32, card }));
+    insertMessage("own", msg("form", "", { role: "bot", kind: "widget", at: 33, card }));
+
+    const read = readMessageText("own", "choice");
+    expect(read?.text).toBe("Question: Which platforms ship first?\nSelected: Desktop, Mobile\n- Desktop: Ship the offline build before Friday.");
+    for (const messageId of ["foreign-choice", "approval", "unanswered", "secret", "form"]) {
+      expect(readMessageText("own", messageId)).toBeNull();
+    }
+    expect(recentMessages(["own"], { since: 10 }).map((hit) => [hit.messageId, hit.snippet])).toEqual([
+      ["choice", "Question: Which platforms ship first? Selected: Desktop, Mobile"],
+      ["text", "Regular chat"],
+    ]);
+    expect(recentMessages(["own"], { until: 19 }, 1).map((hit) => hit.messageId)).toEqual(["text"]);
+    expect(recallMessages("platforms", ["own"], 10, undefined, "any")).toEqual([]);
+
+    const credential = "sk-fixture-option-credential-01234567";
+    insertMessage("own", msg("redacted", "", {
+      role: "bot", kind: "options", card: {
+        title: "Question", subtitle: "Which fixture?", options: [credential], requestType: "question", answered: "answer",
+        answeredText: credential,
+      },
+    }));
+    const redacted = readMessageText("own", "redacted")?.text;
+    expect(redacted).toContain("Selected: «redacted");
+    expect(redacted).not.toContain(credential);
+  });
+
+  it("keeps selected labels when the descriptions exceed the card read budget", () => {
+    const credential = "sk-fixture-option-credential-01234567";
+    const options = Array.from({ length: 10 }, (_, index) => ({
+      label: `Option ${index}`, description: `Use ${credential}. ${"x".repeat(345)} End ${index}.`,
+    }));
+    const questions = [
+      { question: "Which options?", multiSelect: true, options },
+      { question: "Who reviews?", options: [{ label: "Owner", description: "Final review." }] },
+    ];
+    const card: NonNullable<Message["card"]> = {
+      title: "Question", subtitle: "", options: [], requestType: "question", answered: "answer",
+      questionRequest: { version: 1, questions }, answeredText: formatQuestionAnswers(questions, [options.map(o => o.label), ["Owner"]]),
+    };
+    insertMessage("own", msg("details", "", { role: "bot", kind: "options", card }));
+    const read = readMessageText("own", "details")!.text;
+    expect(read.length).toBeLessThanOrEqual(2_400);
+    expect(read).toContain(`Selected: ${options.map(o => o.label).join(", ")}`);
+    expect(read).toContain("Selected: Owner\n- Owner: Final review.");
+    expect(read).toContain("«redacted");
+    expect(read).not.toContain(credential);
+    expect(read.split("\n").filter(line => line.startsWith("- Option")).every(line => /End \d\.$/.test(line))).toBe(true);
+  });
+
+  it("omits conflicting details when stored options have the same redacted label", () => {
+    const first = "sk-fixture-00000000000000000000", second = "sk-fixture-11111111111111111111";
+    const questions = [{ question: "Which account?", options: [
+      { label: first, description: "Use the staging account." }, { label: second, description: "Use the production account." },
+    ] }];
+    insertMessage("own", redactBotAuthored(msg("masked-choice", "", { role: "bot", kind: "options", card: {
+      title: "Question", subtitle: "", options: [], requestType: "question", answered: "answer",
+      questionRequest: { version: 1, questions }, answeredText: formatQuestionAnswers(questions, [[second]]),
+    } })));
+    expect(readMessageText("own", "masked-choice")?.text).toBe("Question: Which account?\nSelected: «redacted 31 chars»");
   });
 
   it("recall by time: a window on ranked hits, a newest-first listing without words", () => {

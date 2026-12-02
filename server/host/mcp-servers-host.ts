@@ -12,6 +12,7 @@ import { MCP_RESTART_ENV } from "../mcp-app-catalog.ts";
 import { createMcpHealth, nameList, toolLabel, type McpHealthDeps } from "../mcp-health.ts";
 import { probeMcpServer } from "../mcp-probe.ts";
 import { isRemoteMcpServer, parseStoredMcpServer, type StoredStdioMcpServer } from "../mcp-registry.ts";
+import type { McpStartupIssue } from "../../shared/mcp-startup.ts";
 import { canUseMcpServer } from "../../shared/tool-scope.ts";
 
 type Bot = { id: string; name: string; mcpServers?: string[]; toolScope?: unknown };
@@ -30,6 +31,7 @@ export interface McpServersHostDeps {
   /** Whether bots' turns run boxed here, each seeing only its own folders. */
   boxed(): boolean;
   start?: McpHealthDeps["start"];
+  healthChanged?(): void;
 }
 
 const CLAIMED_FILE = (dataDir: string) => join(dataDir, "mcp-bot-servers.json");
@@ -78,7 +80,7 @@ export function createMcpServersHost(deps: McpServersHostDeps) {
   };
   const start: McpHealthDeps["start"] = deps.start ?? (async (_name, server, botId) => {
     const result = await probeMcpServer({ ...server, enabled: true }, startCheckTimeout(server.command), undefined, { asBot: asBot(botId) });
-    return result.ok ? { ok: true } : { ok: false, error: result.error };
+    return result;
   });
   const checks = createMcpHealth({
     file: join(deps.dataDir, "mcp-health.json"),
@@ -86,6 +88,7 @@ export function createMcpServersHost(deps: McpServersHostDeps) {
     users: (name) => deps.bots().filter((bot) => started(bot).includes(name)),
     start,
     tell: deps.tell,
+    healthChanged: deps.healthChanged,
   });
   const restarts = new Map<string, number>();
   const health = { ...checks, changed(name: string): void { restarts.set(name, (restarts.get(name) ?? 0) + 1); checks.changed(name); } };
@@ -97,9 +100,9 @@ export function createMcpServersHost(deps: McpServersHostDeps) {
     mounted: (bot: Bot): Record<string, McpServerSpec> => withRestarts(health.usable(bot.id, configured(bot)), restarts),
     prepare: (bot: Bot): Promise<void> => health.prepare(bot.id, started(bot)),
     off: (bot: Bot) => health.off(bot.id, started(bot)),
-    listing: <T extends { name: string }>(server: T): T & { offFor?: string[] } => {
-      const offFor = health.offFor(server.name);
-      return offFor.length ? { ...server, offFor } : server;
+    listing: <T extends { name: string }>(server: T): T & { offFor?: string[]; startupIssue?: McpStartupIssue } => {
+      const failure = health.listing(server.name);
+      return failure ? { ...server, ...failure } : server;
     },
     botAdd: (current: Record<string, unknown>, body: unknown, botId: string): BotMcpServerAdd => addBotMcpServer(current, body, botId, deps.dataDir, deps.boxed()),
     botKeep: (server: StoredStdioMcpServer, botId: string): BotKept => keepForBot(server, botId, deps.dataDir, deps.boxed()),

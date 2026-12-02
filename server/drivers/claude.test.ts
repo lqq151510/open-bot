@@ -686,6 +686,17 @@ describe("ClaudeDriver turns (fake CLI)", () => {
     expect(recorder.events.at(-1)).toMatchObject({ type: "turn.completed", ok: false, stopReason: "update_required" });
   });
 
+  it("settles a native context-overflow frame without echoing the provider's detail or retrying", async () => {
+    const canary = "fixture-only provider context";
+    await create("api-error", { FAKE_CLAUDE_API_ERROR: `502 context_length_exceeded: ${canary}` });
+    await instance.adapter.sendTurn({ threadId: "t-context-overflow", text: "Fixture request" });
+    expect(await recorder.until((event) => event.type === "turn.completed")).toMatchObject({ ok: false, stopReason: "context_overflow" });
+    const errors = recorder.events.filter((event) => event.type === "runtime.error");
+    expect(errors).toEqual([expect.objectContaining({ text: expect.objectContaining({ key: "chat.notice.contextOverflow" }) })]);
+    expect(JSON.stringify(errors)).not.toContain(canary);
+    expect(recorder.events).not.toContainEqual(expect.objectContaining({ type: "turn.retrying" }));
+  });
+
   it("settles a turn its account's weekly limit refused as quota, saying when it resets, with no reply", async () => {
     const resetsAt = Math.floor(Date.now() / 1000) + 3 * 86_400;
     const weekly = { status: "rejected", resetsAt, rateLimitType: "seven_day", overageStatus: "rejected", isUsingOverage: false };

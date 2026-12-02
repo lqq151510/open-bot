@@ -700,6 +700,10 @@ export function Composer({
     setChannelMode((current) => current === "goal" ? "chat" : "goal");
   };
   const goal = !group?.dm ? { on: effectiveChannelMode === "goal", onToggle: toggleGoal, solo: !group } : undefined;
+  const plusMenu = {
+    onAttach: () => fileInput.current?.click(), extraItems: localItems, goal, teach: canLearn ? teachTask : undefined,
+    callBotId: callShown && bot && !group ? bot.id : undefined, allowTranscript: !composerTask?.sharedChat && !composerTask?.routineRunId,
+  };
 
   return (
     <div className={cn("pointer-events-none relative px-5", simpleDock ? "pb-4" : "pb-3")}>
@@ -797,12 +801,8 @@ export function Composer({
         {singleRow && !locked && (
           <div className="flex shrink-0 items-center">
             <PhonePlus
-              onAttach={() => fileInput.current?.click()}
-              extraItems={localItems}
-              goal={goal}
-              teach={canLearn ? teachTask : undefined}
+              {...plusMenu}
               approval={approvalChoice && modeBot && { name: modeBot.name, choice: approvalChoice }}
-              callBotId={bot && !group ? bot.id : undefined}
               place={modeBot && !remoteClient && advanced ? {
                 bot: modeBot,
                 task: composerTask,
@@ -828,12 +828,7 @@ export function Composer({
           />
           {!locked && !singleRow && (
             <div className={cn("flex items-center gap-1", simpleDock ? "shrink-0" : "flex-wrap")}>
-              <ComposerPlusMenu
-                onAttach={() => fileInput.current?.click()}
-                extraItems={localItems}
-                goal={goal}
-                teach={canLearn ? teachTask : undefined}
-              />
+              <ComposerPlusMenu {...plusMenu} />
               {advanced && approvalChoice && <ApprovalModeSelector {...approvalChoice} />}
               {simpleDock && goal?.on && <GoalToggle {...goal} compact />}
               {simpleDock && approvalChoice && profile && bot && approvalModeFor(bot) !== approvalModeFor(profile) && <ApprovalChip choice={approvalChoice} />}

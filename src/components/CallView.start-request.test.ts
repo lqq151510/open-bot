@@ -5,9 +5,9 @@ import { createElement } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AppState } from "@/state/store";
+import type { AppState, Bot } from "@/state/store";
 
-const fixture = vi.hoisted(() => ({ liveCall: null as AppState["liveCall"] }));
+const fixture = vi.hoisted(() => ({ dispatch: vi.fn(), liveCall: null as AppState["liveCall"] }));
 vi.mock("@/state/store", async (importOriginal) => {
   const original = await importOriginal<typeof import("@/state/store")>();
   return {
@@ -21,7 +21,7 @@ vi.mock("@/state/store", async (importOriginal) => {
         } as AppState["config"],
         liveCall: fixture.liveCall,
       },
-      dispatch: vi.fn(),
+      dispatch: fixture.dispatch,
     }),
   };
 });
@@ -30,8 +30,9 @@ vi.mock("./DesktopCapabilities", () => ({
 }));
 vi.mock("@/lib/analytics", () => ({ track: vi.fn() }));
 
-const { CallTargetButton } = await import("./CallView");
+const { CallOverlay, CallTargetButton } = await import("./CallView");
 const { requestCallStart } = await import("@/lib/call-start-request");
+const { speaker } = await import("@/lib/tts");
 const { callMode, setCallMode } = await import("@/lib/call-mode");
 const { currentCall, endCall, startCall } = await import("@/lib/call");
 const { configureLiveMedia, liveMedia, resetLiveMedia } = await import("@/lib/live-call-media");
@@ -60,6 +61,8 @@ afterEach(() => {
   resetLiveMedia();
   endCall();
   onStart.mockClear();
+  fixture.dispatch.mockClear();
+  vi.restoreAllMocks();
   delete window.ogb;
 });
 
@@ -99,5 +102,33 @@ describe("a call started from the composer's + menu", () => {
     expect(liveMedia().phase).toBe("idle");
     expect(onStart).not.toHaveBeenCalled();
     expect(callMode()).toBe("live");
+  });
+});
+
+
+describe("local take-turns dictation", () => {
+  it("keeps partial speech on screen, sends the final request through normal chat and only voices a confirmation for a written reply", async () => {
+    const bot: Bot = { id: "atlas", threadId: "thread-atlas", name: "Atlas", title: "", description: "", color: "blue",
+      notifications: true, unread: false, messages: [], voice: "v", modelSelection: { instanceId: "fixture", model: "fixture" } };
+    let hear!: (line: { text: string; partial: boolean }) => void;
+    const liveRequest = vi.fn();
+    configureLiveMedia({ request: liveRequest });
+    window.ogb = { ...window.ogb!, speechStart: vi.fn(async () => {}), onSpeechTranscript: (listen) => { hear = listen; return () => {}; }, onSpeechEnd: () => () => {} };
+    const spoken = vi.spyOn(speaker, "speak").mockResolvedValue();
+    flushSync(() => { startCall(bot.id); root.render(createElement(CallOverlay, { bot })); });
+    flushSync(() => hear({ text: "an unfinished word", partial: true }));
+    expect(container.textContent).toContain("an unfinished word");
+    expect(fixture.dispatch).not.toHaveBeenCalled();
+    const text = "Leave the code in the chat";
+    flushSync(() => hear({ text, partial: false }));
+    expect(fixture.dispatch.mock.calls).toEqual([[{ type: "send", botId: bot.id, threadId: bot.threadId, text }]]);
+    const answer: Bot = { ...bot, messages: [
+      { id: "request", role: "user", kind: "text", at: 1, text },
+      { id: "answer", role: "bot", kind: "text", at: 2, text: "const answer = 42;", requestMessageId: "request" },
+    ] };
+    flushSync(() => root.render(createElement(CallOverlay, { bot: answer })));
+    expect(spoken).toHaveBeenCalledWith("My reply is in the chat.", expect.anything());
+    expect(spoken.mock.calls.flat().join(" ")).not.toContain("const answer");
+    expect(liveRequest).not.toHaveBeenCalled();
   });
 });

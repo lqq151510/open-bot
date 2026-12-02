@@ -22,7 +22,7 @@ const MINUTE = 60_000;
 const ROUTING = "stream error: workspace routing discovery failed: error sending request";
 const STALL = "No activity for 20 minutes — the routine was stopped";
 const SIGNED_OUT = "Not logged in · Please run /login";
-const SIGN_IN_ACTION = "This bot's AI is signed out. Sign in again in Settings → AI.";
+const SIGN_IN_ACTION = "This bot's AI is signed out. Sign in again in Settings → General.";
 const BUSY = "this thread is already working — interrupt it first";
 const CRASH = "claude exited 3 before result: fake-claude: simulated crash before result";
 const CAPPED = "Stopped after 40 tool calls without a final answer";
@@ -95,6 +95,8 @@ describe("classifyRoutineFailure", () => {
     ["OpenCode sent nothing for 10 minutes with no tool running, so the turn was stopped as stuck.", { stalled: true, stopReason: "rpc_error" }, { kind: "retry", cause: "stalled" }],
     [BUSY, { cause: "busy" }, { kind: "busy" }],
     ["xAI hit a rate limit (HTTP 429). Wait a minute, then run it again.", {}, { kind: "retry", cause: "rate_limited" }],
+    ["HTTP 502: context_length_exceeded", {}, { kind: "final" }],
+    ["The provider hit a temporary error", { stopReason: "context_overflow" }, { kind: "final" }],
     ["Claude is overloaded right now (HTTP 529). This is usually temporary, so try again in a few minutes.", {}, { kind: "retry", cause: "provider" }],
     [ROUTING, {}, { kind: "retry", cause: "provider" }],
     [SIGNED_OUT, { setup: true, stopReason: "auth_required" }, { kind: "owner", cause: "signed_out" }],

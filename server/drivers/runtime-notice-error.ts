@@ -1,5 +1,6 @@
 import type { ServerText } from "../../shared/server-text.ts";
 import { noticeFailure, type ChatNoticeKey } from "../chat-notices.ts";
+import { DRIVER_NOTICE } from "./driver-notices.ts";
 
 export class RuntimeNoticeError extends Error {
   readonly text: ServerText;
@@ -12,4 +13,10 @@ export class RuntimeNoticeError extends Error {
 
 export function runtimeErrorText(error: unknown): ServerText | undefined {
   return error instanceof RuntimeNoticeError ? error.text : undefined;
+}
+
+export class ContextOverflowError extends RuntimeNoticeError {
+  constructor() {
+    super(DRIVER_NOTICE["chat.notice.contextOverflow"], "chat.notice.contextOverflow");
+  }
 }

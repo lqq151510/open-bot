@@ -1,3 +1,4 @@
+import { MISSING_PRODUCT_PERMISSION } from "../../shared/connector-availability";
 import { t } from "@/lib/i18n";
 import type { LocaleKey } from "@/locales";
 
@@ -28,6 +29,15 @@ export function hasActiveConnection(state: ConnectorStatus | undefined): boolean
 
 export function needsReconnect(account: ConnectorAccount): boolean {
   return !ACTIVE.test(account.status) && !UNFINISHED.test(account.status);
+}
+
+export function missingProductPermission(status?: string): boolean {
+  return status === MISSING_PRODUCT_PERMISSION;
+}
+
+export function disconnectAccountConfirmation(service: string, account: Pick<ConnectorAccount, "id" | "alias">) {
+  const identity = account.alias ? `“${account.alias}” (${account.id})` : `“${account.id}”`;
+  return t("connectors.disconnectConfirm", { identity, service });
 }
 
 /** The newest account that stopped working, when the app has no working one left. */

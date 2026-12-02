@@ -18,6 +18,14 @@ const run = (id: string, routineId: string, botId: string, output = "done"): Rou
 });
 
 describe("listTriggers", () => {
+  it("explains why a connected-app routine paused using the stored reason code", () => {
+    const watch: Routine = { ...routine("mail", "bot-a"), checks: ["mail"], enabled: false,
+      checkTroubleCode: "routines.server.checkUnreadDay", checkTrouble: "private provider diagnostic" };
+    const result = listTriggers({ botId: watch.botId, triggerId: watch.id, routines: [watch], webhooks: [], runs: [], timeZone: "UTC", now });
+    expect(result.trigger).toMatchObject({ checks: ["mail"], enabled: false, checkTrouble: expect.stringContaining("24 hours") });
+    expect(JSON.stringify(result)).not.toContain("private provider diagnostic");
+  });
+
   it("lists only the bot's own schedules and webhooks, each with its kind, and scrubs credentials", () => {
     const listed = listTriggers({
       botId: "bot-a", routines: [routine("r1", "bot-a", "Use token sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789 to check."), routine("r2", "bot-b")],
@@ -34,12 +42,20 @@ describe("listTriggers", () => {
   });
 
   it("gives one trigger with its recent fires, and says plainly when the id is not the bot's", () => {
-    const runs = Array.from({ length: 12 }, (_, index) => run(`run-${index}`, "r1", "bot-a", `report ${index}`));
+    const runs = [run("other-bot", "r1", "bot-b"), ...Array.from({ length: 12 }, (_, index) => run(`run-${index}`, "r1", "bot-a", `report ${index}`))];
     const one = listTriggers({ botId: "bot-a", triggerId: "r1", routines: [routine("r1", "bot-a")], webhooks: [], runs, timeZone: "UTC", now });
     expect(one.trigger).toMatchObject({ id: "r1", kind: "schedule" });
-    expect(one.trigger!.recentFires).toHaveLength(10);
+    expect(one.trigger!.recentFires.map((fire) => fire.id)).toEqual(Array.from({ length: 10 }, (_, index) => `run-${index}`));
     expect(listTriggers({ botId: "bot-b", triggerId: "r1", routines: [routine("r1", "bot-a")], webhooks: [], runs, timeZone: "UTC", now }).error)
       .toContain("No trigger with that id belongs to this bot");
+  });
+
+  it("identifies a saved page watch with its paused sources", () => {
+    const url = "https://example.com/releases";
+    const watch = { ...routine("watch", "bot-a"), pageWatch: { cooldownMinutes: 15,
+      sources: [{ url, readAt: now, pausedAt: now, fingerprint: "a".repeat(64) }] } };
+    const listed = listTriggers({ botId: "bot-a", routines: [watch], webhooks: [], runs: [], timeZone: "UTC", now });
+    expect(listed.triggers).toEqual([expect.objectContaining({ id: "watch", kind: "page_watch", watching: [{ url, paused: true }] })]);
   });
 });
 

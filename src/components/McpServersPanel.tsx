@@ -32,6 +32,7 @@ import { McpServerEditor, type McpServerSubmission } from "./McpServerEditor";
 import { isRemoteMcpListing, type McpServerListing } from "./mcp-draft";
 import { HOSTED_MCP_APPS, hostedConnections, hostedMcpApp, hostedServerName, type HostedApp, type HostedConnections, type HostedMcpAppId } from "@/lib/hosted-mcp-apps";
 import { POSTIZ_SERVER } from "../../shared/postiz";
+import { isMcpStartupIssue, type McpStartupIssue } from "../../shared/mcp-startup";
 import { CHAT_TOOL_LIMIT, chatToolBudgetFit } from "../../shared/tool-budget";
 import { openBotSettings } from "./bot-panel/panel-link";
 
@@ -43,6 +44,7 @@ export interface ProbeResult {
   auth?: "required";
   /** `keys`: the server refused the headers it was sent; `unreachable` and `timeout` may pass on a second try. */
   reason?: "keys" | "unreachable" | "timeout";
+  startupIssue?: McpStartupIssue;
   status?: number;
   /** This panel's own note: the test ran right after the server was saved, so a failure means it was saved but off. */
   saved?: boolean;
@@ -77,8 +79,14 @@ export async function signedInToolsCheck(
   return { ...tested, error: t("hostedMcp.testFailed", { service, reason: reason && !/[.!?]$/.test(reason) ? `${reason}.` : reason }) };
 }
 
+const startupHint = (issue: McpStartupIssue) => t(`mcp.startup.${isMcpStartupIssue(issue) ? issue : "unknown"}`);
+function listedStartupIssue(server: McpServerListing) {
+  return !isRemoteMcpListing(server) && server.enabled && !server.managedBy && !server.runsOn ? server.startupIssue : undefined;
+}
+
 /** Security: names the headers, never their values. */
 function failureReason(server: McpServerListing, result: ProbeResult): string {
+  if (!isRemoteMcpListing(server) && result.startupIssue) return startupHint(result.startupIssue);
   if (result.reason !== "keys" || !isRemoteMcpListing(server)) return result.error ?? "";
   const reason = result.status ? `HTTP ${result.status}` : t("mcp.check.unauthorized");
   if (!server.headerKeys.length) return t("mcp.check.keysNeeded", { reason });
@@ -118,6 +126,7 @@ export function McpServersPanel({ embedded = false, hostedCards, hideHosted = fa
   const [error, setError] = useState<string | McpMessage | null>(null);
   const [notice, setNotice] = useState<(McpMessage & { stateKey?: LocaleKey }) | null>(null);
   const [probe, setProbe] = useState<Record<string, ProbeResult>>({});
+  const probeFor = (name: string) => Object.hasOwn(probe, name) ? probe[name] : undefined;
   const [signingIn, setSigningIn] = useState<string | null>(null);
   const signInAbort = useRef<AbortController | null>(null);
   const signInComplete = useRef<((result: McpSignInStatus) => void) | null>(null);
@@ -138,11 +147,24 @@ export function McpServersPanel({ embedded = false, hostedCards, hideHosted = fa
   const onConnections = hostedCards?.onConnections;
   useEffect(() => { if (connections) onConnections?.(connections); }, [connections, onConnections]);
 
-  const listed = (next: McpServerListing[] | undefined) => {
-    setServers(next ?? []);
-    updateMcpServers(next ?? []);
-    return next ?? [];
-  };
+  const listedIssues = useRef(new Map<string, McpStartupIssue>());
+  const listed = useCallback((servers: McpServerListing[] = []) => {
+    const latest = new Map<string, McpStartupIssue>();
+    for (const server of servers) {
+      const issue = listedStartupIssue(server);
+      if (issue) latest.set(server.name, issue);
+    }
+    const resolved = [...listedIssues.current].filter(([name, issue]) => latest.get(name) !== issue);
+    listedIssues.current = latest;
+    if (resolved.length) setProbe((current) => {
+      const next = { ...current };
+      for (const [name, issue] of resolved) if (next[name]?.startupIssue === issue) delete next[name];
+      return next;
+    });
+    setServers(servers);
+    updateMcpServers(servers);
+    return servers;
+  }, []);
   const forgetProbe = (name: string) => setProbe((current) => {
     const next = { ...current };
     delete next[name];
@@ -156,8 +178,7 @@ export function McpServersPanel({ embedded = false, hostedCards, hideHosted = fa
     return api("/api/mcp/servers")
       .then((result) => {
         if (generation === loadGeneration.current) {
-          setServers(result.servers ?? []);
-          updateMcpServers(result.servers ?? []);
+          listed(result.servers);
         }
       })
       .catch((cause) => {
@@ -166,7 +187,7 @@ export function McpServersPanel({ embedded = false, hostedCards, hideHosted = fa
       .finally(() => {
         if (generation === loadGeneration.current) setBusy(null);
       });
-  }, []);
+  }, [listed]);
 
   useEffect(() => {
     mounted.current = true;
@@ -175,22 +196,33 @@ export function McpServersPanel({ embedded = false, hostedCards, hideHosted = fa
   }, [load, refreshKey]);
 
   const busyNow = useRef<string | null>(null);
+  const refreshPending = useRef(false);
+  const latestRefresh = useRef(0);
   busyNow.current = busy;
+  const refresh = useCallback(() => {
+    if (busyNow.current !== null) {
+      refreshPending.current = true;
+      return;
+    }
+    refreshPending.current = false;
+    const generation = loadGeneration.current;
+    const request = ++latestRefresh.current;
+    void api("/api/mcp/servers").then((result) => {
+      if (!mounted.current || request !== latestRefresh.current) return;
+      if (busyNow.current !== null || generation !== loadGeneration.current) {
+        refresh();
+        return;
+      }
+      listed(result.servers);
+    }).catch(() => {});
+  }, [listed]);
+  useEffect(() => listenLiveFrames({
+    onFrame: (frame) => { if (frame.kind === "mcp.changed") refresh(); },
+    onMissedFrames: refresh,
+  }), [refresh]);
   useEffect(() => {
-    const refresh = () => {
-      if (busyNow.current !== null) return;
-      const generation = loadGeneration.current;
-      void api("/api/mcp/servers").then((result) => {
-        if (!mounted.current || busyNow.current !== null || generation !== loadGeneration.current) return;
-        setServers(result.servers ?? []);
-        updateMcpServers(result.servers ?? []);
-      }).catch(() => {});
-    };
-    return listenLiveFrames({
-      onFrame: (frame) => { if (frame.kind === "mcp.changed") refresh(); },
-      onMissedFrames: refresh,
-    });
-  }, []);
+    if (busy === null && refreshPending.current) refresh();
+  }, [busy, refresh]);
 
   const closeEditor = () => { setEditing(null); setFixingKeys(false); };
   const openEditor = (name: string | "new", keys = false) => {
@@ -497,7 +529,7 @@ export function McpServersPanel({ embedded = false, hostedCards, hideHosted = fa
   function renderHostedCard(app: HostedApp) {
     const server = servers?.find((listed) => hostedOf(listed) === app);
     const connected = Boolean(connections?.[app.id]);
-    const result = server && probe[server.name];
+    const result = server && probeFor(server.name);
     const failed = error || (cardFailure?.id === app.id ? cardFailure.message : null) || (result && !result.ok ? result.error : null);
     const pending = busy !== null || signingIn !== null;
     const mine = busy === `hosted:${app.id}` || (server !== undefined && (signingIn === server.name || busy === `signout:${server.name}`));
@@ -602,7 +634,28 @@ export function McpServersPanel({ embedded = false, hostedCards, hideHosted = fa
           <div className="mt-5 space-y-3">
             {visibleServers?.map((server) => {
               const hosted = hostedOf(server);
-              const result = probe[server.name];
+              const result = probeFor(server.name);
+              const localCommand = !isRemoteMcpListing(server) && !server.managedBy && !server.runsOn;
+              const startupIssue = listedStartupIssue(server);
+              const leadWithTest = localCommand && !startupIssue && Boolean(result?.startupIssue);
+              const testStatus = result && signingIn !== server.name && (
+                <div role="status" className={cn("mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg px-3 py-2 text-[12px]", result.ok ? "bg-success/10 text-success" : result.auth === "required" ? "bg-warning/10 text-warning" : "bg-danger/10 text-danger")}>
+                  {result.auth === "required" ? t("mcp.auth.required") : result.ok ? (
+                    <span className="flex items-start gap-2"><CheckCircle2 size={14} className="mt-px shrink-0" /> {connectedLabel(result)}</span>
+                  ) : (
+                    <>
+                      <span className="min-w-0 flex-1">{t(server.enabled ? "mcp.check.failed" : result.saved ? "mcp.check.savedOff" : "mcp.check.failedOff", { reason: startupIssue && startupIssue === result.startupIssue ? "" : failureReason(server, result) })}</span>
+                      {(result.reason === "keys" && isRemoteMcpListing(server)) || result.reason === "unreachable" || result.reason === "timeout" ? (
+                        <button type="button" disabled={busy !== null || signingIn !== null}
+                          onClick={() => result.reason === "keys" ? openEditor(server.name, true) : void connect(server.name)}
+                          className="shrink-0 rounded-lg bg-card px-2.5 py-1.5 font-medium text-ink hover:bg-raised-hover disabled:opacity-40">
+                          {t(result.reason === "keys" ? "mcp.check.fixKeys" : "mcp.check.tryAgain")}
+                        </button>
+                      ) : null}
+                    </>
+                  )}
+                </div>
+              );
               const auth = isRemoteMcpListing(server) ? server.auth : undefined;
               const canSignIn = isRemoteMcpListing(server) && !server.runsOn
                 && (auth === "needs-sign-in" || result?.auth === "required" || ((Boolean(hosted) || Boolean(server.oauth)) && auth !== "signed-in"));
@@ -621,6 +674,8 @@ export function McpServersPanel({ embedded = false, hostedCards, hideHosted = fa
                       </div>
                       {server.managedBy && <div className="mt-1 text-[12px] text-ink-secondary">{t("policy.mcpBlocked", { organization: server.managedBy })}</div>}
                       {server.runsOn && <div data-mcp-runs-on className="mt-1 text-[12px] text-ink-secondary">{t("mcp.runsOn", { computer: server.runsOn.label })}</div>}
+                      {startupIssue && <p data-mcp-startup-issue className="mt-1 text-[13px] leading-relaxed text-danger">{startupHint(startupIssue)}</p>}
+                      {leadWithTest && testStatus}
                       {server.bot && <div data-mcp-own-bot className="mt-1 text-[12px] text-ink-secondary">{t("mcp.ownBot", { bot: botName(server.bot) })}</div>}
                       {server.offFor?.length ? <div data-mcp-off-for className="mt-1 text-[12px] text-ink-secondary">{t("mcp.offFor", { bots: server.offFor.map(botName).join(", ") })}</div> : null}
                       <div className="mt-1 truncate font-mono text-[12px] text-ink-secondary">{isRemoteMcpListing(server) ? server.url : [server.command, ...server.args].join(" ")}</div>
@@ -677,24 +732,7 @@ export function McpServersPanel({ embedded = false, hostedCards, hideHosted = fa
                       <Loader2 size={13} className="animate-spin" aria-hidden="true" /> {t("mcp.check.testingOff")}
                     </div>
                   )}
-                  {result && signingIn !== server.name && (
-                    <div role="status" className={cn("mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg px-3 py-2 text-[12px]", result.ok ? "bg-success/10 text-success" : result.auth === "required" ? "bg-warning/10 text-warning" : "bg-danger/10 text-danger")}>
-                      {result.auth === "required" ? t("mcp.auth.required") : result.ok ? (
-                        <span className="flex items-start gap-2"><CheckCircle2 size={14} className="mt-px shrink-0" /> {connectedLabel(result)}</span>
-                      ) : (
-                        <>
-                          <span className="min-w-0 flex-1">{t(server.enabled ? "mcp.check.failed" : result.saved ? "mcp.check.savedOff" : "mcp.check.failedOff", { reason: failureReason(server, result) })}</span>
-                          {(result.reason === "keys" && isRemoteMcpListing(server)) || result.reason === "unreachable" || result.reason === "timeout" ? (
-                            <button type="button" disabled={busy !== null || signingIn !== null}
-                              onClick={() => result.reason === "keys" ? openEditor(server.name, true) : void connect(server.name)}
-                              className="shrink-0 rounded-lg bg-card px-2.5 py-1.5 font-medium text-ink hover:bg-raised-hover disabled:opacity-40">
-                              {t(result.reason === "keys" ? "mcp.check.fixKeys" : "mcp.check.tryAgain")}
-                            </button>
-                          ) : null}
-                        </>
-                      )}
-                    </div>
-                  )}
+                  {!leadWithTest && testStatus}
                 </div>
               );
             })}

@@ -327,6 +327,7 @@ const readTree = (path: string) => (existsSync(path) ? readFileSync(path, "utf8"
 
 /** English on purpose: what reaches a line here is not words a person reads in it. */
 const ALLOWED: ReadonlyArray<{ file: string; snippet: string; why: string }> = [
+  { file: "server/live-transcript-query.ts", snippet: "Voice call transcript\n …  …", why: "session_search returns the page text and navigation IDs only to the model in the private source thread; the call sheet receives structured pages" },
   { file: "server/host/helper-suggestion.ts", snippet: "Want me to sort your email for free?", why: "the app draws this suggestion in its own words (setupSuggestion)" },
   { file: "shared/client-cancel.ts", snippet: "You stopped this.", why: "a stopped turn's marker: the app says it in the reader's language (chat.turnStopped)" },
 ];
@@ -336,7 +337,6 @@ const PENDING: Readonly<Record<string, ReadonlyArray<readonly [file: string, sni
   "runs and routines": [
     ["server/app-trigger-requests.ts", "When an email arrives in Gmail …"],
     ["server/app-trigger-requests.ts", "When “ … ” happens in  …  …"],
-    ["server/app-trigger-requests.ts", "(it checks every 15 minutes)"],
     ["server/app-trigger-requests.ts", "reviews the event"],
     ["server/routine-requests.ts", "Each time  … 's usage limit resets"],
     ["server/routine-requests.ts", "When  … 's usage limit resets"],

@@ -2,7 +2,7 @@
 import { createElement } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { Message } from "@/state/store";
 import { CallRecordRow } from "./CallRecordRow";
@@ -27,15 +27,15 @@ describe("CallSheet", () => {
   const host = document.createElement("div");
   document.body.append(host);
   const root = createRoot(host);
-  const draw = (list: readonly Message[] = transcript) =>
-    flushSync(() => root.render(createElement(CallRecordRow, { message: record, transcript: list, botName: "Kiwi", threadId: "t", busy: false, hasMore: false })));
+  const draw = (list: readonly Message[] = transcript, message = record) =>
+    flushSync(() => root.render(createElement(CallRecordRow, { message, transcript: list, botName: "Kiwi", threadId: "t", busy: false, hasMore: false })));
   const sheet = () => document.querySelector<HTMLElement>('[data-testid="call-sheet"]');
   const openSheet = () => {
     const button = host.querySelector<HTMLButtonElement>('[data-testid="call-record"] button');
     expect(button).not.toBeNull();
     flushSync(() => button!.click());
   };
-  afterEach(() => flushSync(() => root.render(null)));
+  afterEach(() => { flushSync(() => root.render(null)); vi.unstubAllGlobals(); });
 
   it("is closed until the row is clicked, and the row says it opens a dialog", () => {
     draw();
@@ -72,6 +72,25 @@ describe("CallSheet", () => {
     expect(text).not.toContain("typed before the call");
     expect(text).not.toContain("Typed answer.");
     expect(text).toContain("Nothing else said on the call is kept.");
+  });
+
+  it("opens only the selected call's text and reads a middle page on demand", async () => {
+    const fetchPage = vi.fn(async (path: string) => {
+      const params = new URL(path, "http://localhost").searchParams;
+      expect(Object.fromEntries(params)).toMatchObject({ botId: "bot", threadId: "t", callId: "c1" });
+      const page = Number(params.get("page"));
+      return Response.json({ page: { page, pages: 3, text: ["Starting line", "Middle detail", "Closing line"][page - 1] } });
+    });
+    vi.stubGlobal("fetch", fetchPage);
+    draw(transcript, { ...record, call: { ...record.call!, transcriptKept: true } });
+    expect(fetchPage).not.toHaveBeenCalled();
+    openSheet();
+    await expect.poll(() => sheet()?.textContent).toContain("Starting line");
+    expect(sheet()?.textContent).toContain("You chose to keep this call");
+    flushSync(() => [...sheet()!.querySelectorAll("button")].find((button) => button.textContent === "Next")!.click());
+    await expect.poll(() => sheet()?.textContent).toContain("Middle detail");
+    expect(sheet()?.textContent).toContain("2 / 3");
+    expect(fetchPage).toHaveBeenCalledTimes(2);
   });
 
   it("says so when nothing was asked on the call", () => {

@@ -1,10 +1,15 @@
 import { redactParams, redactSecretsInText } from "../shared/redact.ts";
 import { formatServerText, isReferenceParam, type ServerText, type ServerTextParams } from "../shared/server-text.ts";
 import { CHAT_NOTICE } from "./chat-notices.ts";
+import { isRoutineCheckPause, type RoutineCheckPauseCode } from "../shared/routine-check-pause.ts";
+import type { Routine } from "../shared/routines.ts";
+import { unreadForDay } from "./routine-check-pacing.ts";
 import type { RoutineCheckResult } from "./routines.ts";
 
 /** The client words each line by key and falls back to this English, which the server keeps storing for older clients. */
 export const ROUTINE_LINE = {
+  "routines.server.checkSetupIncomplete": "Paused because the connected apps for this routine are not set up. Connect them and allow the bot to read them, then resume the routine.",
+  "routines.server.checkUnreadDay": "Paused because this routine could not read any of its connected apps for 24 hours. Check the connections, then resume the routine.",
   "routines.server.checksFailed": "The checks could not run; they try again at the next check.",
   "routines.server.nothingNew": "Nothing new since the last check",
   "routines.server.limitWait": "Waiting for the AI's usage limit to reset; this run starts again at {resets}",
@@ -14,7 +19,7 @@ export const ROUTINE_LINE = {
   "routines.server.waitingToStart": "Waiting to start: {failure}",
   "routines.server.stillBusy": "Did not start: still busy after {minutes} minutes ({failure})",
   "routines.server.failedAfterRetry": "Failed after one automatic retry: {failure}",
-  "routines.server.signedOut": "This bot's AI is signed out. Sign in again in Settings → AI. The AI said: “{failure}”",
+  "routines.server.signedOut": "This bot's AI is signed out. Sign in again in Settings → General. The AI said: “{failure}”",
   "routines.server.part.stalled": "the AI stalled",
   "routines.server.part.rateLimited": "a rate limit",
   "routines.server.part.provider": "a temporary error",
@@ -25,10 +30,6 @@ export const ROUTINE_LINE = {
 export type RoutineLineKey = keyof typeof ROUTINE_LINE;
 
 export const RUN_LINE_MAX = 500;
-
-export interface RoutineTroubleCode {
-  checkTroubleCode?: string;
-}
 
 /** Catalog keys and params beside a run's fixed lines. A client words one only while its field still reads as that
  * line's English. */
@@ -81,9 +82,33 @@ export function runLineFields(field: "error" | "attention", english: string, tex
   return { ...line.codes, [field]: line.text };
 }
 
-export function applyCheckResult(routine: RoutineTroubleCode & { checkTrouble?: string; wakeAt?: number; checkedAt?: number }, result: RoutineCheckResult, now: number): void {
+export function clearCheckPause(routine: Routine): void {
+  delete routine.unreadSince;
+  delete routine.checkPausedAt;
+  if (isRoutineCheckPause(routine.checkTroubleCode)) {
+    delete routine.checkTrouble;
+    delete routine.checkTroubleCode;
+  }
+}
+
+export function applyCheckResult(routine: Routine, result: RoutineCheckResult, now: number): boolean {
+  if (!routine.enabled && isRoutineCheckPause(routine.checkTroubleCode)) return false;
+  let pause: RoutineCheckPauseCode | undefined;
+  if (result.appRead === "unavailable") {
+    routine.unreadSince ??= now;
+    if (unreadForDay(routine.unreadSince, now)) pause = "routines.server.checkUnreadDay";
+  } else if (result.appRead !== "unknown") {
+    delete routine.unreadSince;
+    if (result.appRead === "setup-incomplete") pause = "routines.server.checkSetupIncomplete";
+  }
   for (const field of ["wakeAt", "checkTrouble", "checkTroubleCode"] as const) delete routine[field];
+  if (pause && routine.enabled) {
+    routine.checkPausedAt = Math.max(now, routine.updatedAt + 1);
+    Object.assign(routine, { enabled: false, nextRunAt: null, updatedAt: routine.checkPausedAt, checkTrouble: routineLine(pause), checkTroubleCode: pause });
+    return true;
+  }
   Object.assign(routine, result.wakeAt === undefined ? {} : { wakeAt: result.wakeAt },
     result.trouble ? { checkTrouble: result.trouble.slice(0, 300), ...(result.troubleCode ? { checkTroubleCode: result.troubleCode } : {}) } : {},
     result.trouble || result.run ? {} : { checkedAt: now });
+  return false;
 }

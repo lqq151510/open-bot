@@ -46,7 +46,7 @@ function setup(options: { boxed?: boolean; data?: string; bots?: Array<{ id: str
     // The image's python has no `mcp` module: these start only in Iris's own box, where it is installed.
     start: async (name, server, botId) => {
       started.push(`${name}:${botId}`);
-      if (name === "broken") return { ok: false, error: "The server stopped before the MCP handshake finished." };
+      if (name === "broken") return { ok: false, error: "The server stopped before the MCP handshake finished.", startupIssue: "exited" };
       return server.command === "/usr/bin/python3" && botId !== "iris" ? { ok: false, error: "No module named 'mcp'" } : { ok: true };
     },
   });
@@ -68,7 +68,8 @@ it("moves servers in one bot's folders to that bot once, says so once, and keeps
   expect(started.sort(), "Iris's own servers are started for Iris only, every bot's once for all").toEqual(["blender-own:iris", "blender:iris", "broken:iris", "notes:iris", "sketch-suite:iris"]);
   expect(host.off(PAUL)).toEqual([{ name: "broken", error: "The server stopped before the MCP handshake finished." }]);
   expect(host.off(NOTES_ONLY), "a bot whose tool selection never reaches it is not told about it").toEqual([]);
-  expect(host.health.offFor("broken"), "nor a bot whose AI starts no servers").toEqual(["iris", "paul"]);
+  expect(host.listing({ name: "broken", enabled: true }), "nor a bot whose AI starts no servers").toEqual({ name: "broken", enabled: true, offFor: ["iris", "paul"], startupIssue: "exited" });
+  expect(host.listing({ name: "notes", enabled: true })).toEqual({ name: "notes", enabled: true });
 
   host.boot();
   await host.health.settled();
@@ -145,6 +146,7 @@ it("leaves servers reached by URL alone", async () => {
   cfg.mcpServers!.linear = { type: "http", url: "https://mcp.linear.app/mcp", headers: {}, enabled: true };
   host.health.changed("linear");
   expect(host.mounted(PAUL).linear).toEqual({ type: "http", url: "https://mcp.linear.app/mcp", headers: {} });
+  expect(host.listing({ name: "linear", enabled: true })).not.toHaveProperty("startupIssue");
 });
 
 it("a package runner's first check waits for its download; any other program's keeps the short wait", () => {

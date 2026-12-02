@@ -2,10 +2,13 @@ import { useId, useRef, useState, type KeyboardEvent, type MouseEvent, type Ref 
 import { Clock, Ellipsis, MessageSquare, Pause, Play, Trash2 } from "lucide-react";
 import { cn } from "@/lib/cn";
 import { t } from "@/lib/i18n";
-import { routineNextLabel } from "@/lib/routine-display";
+import { latestRoutineRun, routineHeldNote, routineNextLabel, routineRunLabel, routineRunText, routineRunTone } from "@/lib/routine-display";
 import type { Routine } from "@/lib/routines";
 import { scheduleLabel } from "@/lib/schedule-label";
+import { useShowThreads } from "@/lib/thread-preferences";
+import { existingThreadTarget } from "@/lib/thread-target";
 import { useStore } from "@/state/store";
+import { openThread } from "@/state/thread-navigation";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { Switch } from "../SettingsPrimitives";
 import { SidebarPopoverMenu, type SidebarMenuItem } from "../SidebarPopoverMenu";
@@ -18,17 +21,33 @@ export function RoutineRow({ routine, onEditInChat, linked, titleRef }: {
   titleRef?: Ref<HTMLButtonElement>;
 }) {
   const { state, dispatch } = useStore();
+  const showThreads = useShowThreads();
   const [expanded, setExpanded] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [pending, setPending] = useState<"toggle" | "delete" | "test" | null>(null);
   const [failure, setFailure] = useState("");
+  const [testRunId, setTestRunId] = useState<string | null>();
   const sending = useRef(false);
   const row = useRef<HTMLDivElement>(null);
   const detailsId = useId();
   const next = routineNextLabel(routine);
+  const held = routineHeldNote(routine);
   const schedule = routine.enabled ? scheduleLabel(routine.schedule) : next;
   const elapsed = routine.schedule.type === "once" && routine.schedule.at <= Date.now();
   const running = state.routineRuns.some((run) => run.routineId === routine.id && ["queued", "running", "waiting"].includes(run.status));
+  const run = testRunId === undefined ? latestRoutineRun(routine.id, state.routineRuns)
+    : state.routineRuns.find((candidate) => candidate.id === testRunId && candidate.routineId === routine.id);
+  const runStatus = run ? routineRunLabel(run) : pending === "test" ? t("routines.starting") : null;
+  const runLine = run && (run.error ? routineRunText(run, "error")
+    : run.attention ? routineRunText(run, "attention")
+    : run.report?.state !== "quiet" ? routineRunText(run, "output") : "");
+  const report = run?.report?.state === "posted" ? run.report : undefined;
+  const reportTarget = run && report ? existingThreadTarget({ botId: run.botId, threadId: report.threadId }, state) : undefined;
+  const openReport = () => {
+    if (!report || !reportTarget || !openThread(dispatch, reportTarget, state, showThreads)) return;
+    dispatch({ type: "toggleSettings", open: false });
+    dispatch({ type: "focusMessage", threadId: report.threadId, messageId: report.messageId });
+  };
   const begin = (operation: NonNullable<typeof pending>) => {
     if (sending.current) return false;
     sending.current = true;
@@ -45,8 +64,12 @@ export function RoutineRow({ routine, onEditInChat, linked, titleRef }: {
   const test = () => {
     if (running || !begin("test")) return;
     setExpanded(true);
+    setTestRunId(null);
     dispatch({ type: "runRoutine", routineId: routine.id,
-      onStarted: (run) => dispatch({ type: "routineRunsLoaded", runs: [run] }), onError, onSettled: settle,
+      onStarted: (run) => {
+        dispatch({ type: "routineRunsLoaded", runs: [run] });
+        setTestRunId(run.id);
+      }, onError, onSettled: settle,
     });
   };
   const remove = () => {
@@ -89,10 +112,26 @@ export function RoutineRow({ routine, onEditInChat, linked, titleRef }: {
         </>}
       </div>
       {expanded && <div id={detailsId} data-panel-routine-details={routine.id} className="space-y-2 px-3 pb-3 text-[13px]">
+        {held && <p role="status" className="text-ink-secondary">{held}</p>}
         <dl className="space-y-2">
           <div><dt className="text-ink-secondary">{t("routines.drawer.what")}</dt><dd className="whitespace-pre-wrap break-words">{routine.prompt}</dd></div>
-          <div><dt className="text-ink-secondary">{t("routines.drawer.schedule")}</dt><dd>{scheduleLabel(routine.schedule)}</dd></div>
+          <div><dt className="text-ink-secondary">{t("routines.drawer.schedule")}</dt><dd>{routine.pageWatch ? (
+            <ul className="space-y-1 break-all">{routine.pageWatch.sources.map((source) => <li key={source.url}>
+              {source.url}{source.pausedAt !== undefined && <> · {t("routines.pausedSchedule")}</>}
+            </li>)}</ul>
+          ) : scheduleLabel(routine.schedule)}</dd></div>
         </dl>
+        {runStatus && <div data-routine-run-feedback className="space-y-1 rounded-lg bg-inset px-2.5 py-2 text-[12px]">
+          <div role="status" className="space-y-1">
+            <p className={cn("font-medium", run && routineRunTone(run))}>
+              {t(testRunId === undefined ? "routines.latestRun" : "botPanel.routines.testStatus", { status: runStatus })}
+            </p>
+            {runLine && <p className="whitespace-pre-wrap break-words text-ink-secondary">{runLine}</p>}
+            {run?.report?.state === "quiet" && <p className="text-ink-secondary">{t("automations.run.nothingNew")}</p>}
+            {run?.report?.state === "pending" && <p className="text-ink-secondary">{t("routines.results.pending")}</p>}
+          </div>
+          {reportTarget && <button type="button" onClick={openReport} className="rounded-sm text-accent-text hover:underline">{t("routines.results.showReport")}</button>}
+        </div>}
         {actions.length > 0 && <div className="flex flex-wrap gap-1">{actions.map((action) => (
           <button type="button" key={action.key} data-routine-action={action.key} disabled={action.disabled} onClick={action.onSelect}
             className={cn("rounded-md px-2 py-1 hover:bg-raised disabled:opacity-45", action.key === "delete" && "text-danger")}>{action.label}</button>

@@ -42,9 +42,9 @@ export function appStatusParts(trigger: AppTrigger, hasRun: boolean): string[] {
   return parts;
 }
 
-/** The chat card's line before the first run: "Checks every 15 minutes · waiting for the first email". */
 export function appWaitingLine(trigger: AppTrigger): string {
-  const line = appStatusParts(trigger, false).join(" · ");
+  if (trigger.lastEventAt) return "";
+  const line = t(trigger.event === GMAIL_MESSAGE ? "automations.app.waitingEmail" : "automations.app.waiting");
   return line.charAt(0).toLocaleUpperCase() + line.slice(1);
 }
 

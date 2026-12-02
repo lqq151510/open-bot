@@ -2,6 +2,7 @@ import type { Routine, RoutineRun } from "./routines";
 import { activeLocale, t } from "./i18n";
 import { routineLineText } from "./activity-text";
 import { clockOptions } from "./clock-time";
+import { isRoutineCheckPause } from "../../shared/routine-check-pause";
 
 export function routineRunTime(run: RoutineRun): number {
   return run.createdAt || run.startedAt || run.scheduledFor;
@@ -44,9 +45,9 @@ export function routineScheduleState(routine: Routine): string {
   return routine.enabled ? t("routines.activeSchedule") : t("routines.pausedSchedule");
 }
 
-/** Why OpenBot keeps this routine paused, while it does (its owner left: shared/routines.ts RoutineHoldCause). */
-export function routineHeldNote(routine: Routine): string | null {
-  return routine.heldFor ? t(`routines.heldFor.${routine.heldFor}`) : null;
+export function routineHeldNote(routine: Pick<Routine, "enabled" | "heldFor" | "checkTroubleCode">): string | null {
+  if (routine.heldFor) return t(`routines.heldFor.${routine.heldFor}`);
+  return !routine.enabled && isRoutineCheckPause(routine.checkTroubleCode) ? t(routine.checkTroubleCode) : null;
 }
 
 export function routineNextLabel(routine: Routine): string {

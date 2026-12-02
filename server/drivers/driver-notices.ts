@@ -1,4 +1,5 @@
 export const DRIVER_NOTICE = {
+  "chat.notice.contextOverflow": "This conversation exceeds the model's context window. Shorten the input or start a new chat. If a tool already ran, continue only the remaining steps.",
   "chat.notice.elicitationUrlDeclined": "{server} asked you to open a link to continue. OpenBot can't open it from here, so the request was declined. Open the link yourself, then ask the bot to try again.",
   "chat.notice.elicitationUrlDeclinedWithUrl": "{server} asked you to open a link to continue: {url}. OpenBot can't open it from here, so the request was declined. Open the link yourself, then ask the bot to try again.",
   "chat.notice.elicitationUrlDeclinedGeneric": "An MCP server asked you to open a link to continue. OpenBot can't open it from here, so the request was declined. Open the link yourself, then ask the bot to try again.",

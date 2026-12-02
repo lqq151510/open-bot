@@ -1,8 +1,15 @@
-// Google answers 403 ACCESS_TOKEN_SCOPE_INSUFFICIENT when a grant lacks a scope (gmail.settings.basic for a filter), and
-// Composio's default auth config never asks for it, so reconnecting cannot help: the fix is the person's own auth config.
+// Google answers 403 ACCESS_TOKEN_SCOPE_INSUFFICIENT when a grant lacks a scope. Composio's default Google Docs, Sheets
+// and Slides configs request each product's scope and userinfo.email; the default Gmail config omits settings scopes.
 // Only failed calls count: Composio's successful answers quote the same wording (COMPOSIO_SEARCH_TOOLS known_pitfalls).
 
 const SCOPE_ERROR = /ACCESS_TOKEN_SCOPE_INSUFFICIENT|insufficient authentication scopes|insufficientPermissions/i;
+const GOOGLE_PRODUCTS = new Map([
+  ["GOOGLEDOCS", "Google Docs"],
+  ["GOOGLESHEETS", "Google Sheets"],
+  ["GOOGLESLIDES", "Google Slides"],
+]);
+
+const googleProduct = (tool: string) => GOOGLE_PRODUCTS.get(tool.split("_")[0] ?? "");
 
 function requiredScope(slug: string): string | null {
   if (!slug.startsWith("GMAIL_")) return null;
@@ -18,7 +25,7 @@ function appName(slug: string): string {
   return toolkit.charAt(0) + toolkit.slice(1).toLowerCase();
 }
 
-export function scopeHint(slugs: readonly string[]): string {
+function customConfigHint(slugs: readonly string[]): string {
   const slug = slugs.find((candidate) => requiredScope(candidate)) ?? slugs[0] ?? "";
   const app = slug ? appName(slug) : null;
   const scope = slug ? requiredScope(slug) : null;
@@ -28,6 +35,18 @@ export function scopeHint(slugs: readonly string[]): string {
     `To allow it, the person creates their own ${app ? `${app} ` : ""}auth config in their Composio project that includes ${permission}, ` +
     `then reconnects ${app ?? "the app"} under Connected apps; OpenBot uses that config automatically. ` +
     `Tell the person this. Do not retry this call.`;
+}
+
+export function scopeHint(slugs: readonly string[]): string {
+  const products = [...new Set(slugs.flatMap((tool) => googleProduct(tool) ?? []))];
+  if (!products.length) return customConfigHint(slugs);
+  const apps = products.join(", ");
+  const advice = `OpenBot note: ${apps} refused this action because the account lacks a required permission. ` +
+    `Tell the person to reconnect ${apps} in Connected apps and select each product's permission on the Google consent screen. ` +
+    "If they use their own Composio auth config, check that it requests the product permission and Google Account email. " +
+    "Do not retry a refused action before they reconnect. Keep the results of any actions that already succeeded.";
+  const otherTools = slugs.filter((tool) => !googleProduct(tool));
+  return otherTools.length ? `${advice}\n${customConfigHint(otherTools)}` : advice;
 }
 
 type ToolResultFrame = { result?: { content?: unknown; isError?: unknown } };

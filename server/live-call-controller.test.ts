@@ -514,12 +514,12 @@ describe("LiveCallController relay", () => {
       hear(t, "what is on my calendar", 100);
       await delegate(t, "del_1", 400);
       expect(signedOut(t)).toEqual([expect.objectContaining({ delegation_id: "del_1" })]);
-      expect(t.socket().appends("commentary").some((e) => String(e.content).includes("could not be sent"))).toBe(false);
+      expect(t.socket().appends("commentary").some((e) => String(e.content).includes("couldn’t start that request"))).toBe(false);
       expect(t.socket().sent.at(-1)).toMatchObject({ type: "session.close" });
       hear(t, "and tomorrow", 2_000);
       await delegate(t, "del_2", 2_300);
       expect(signedOut(t)).toHaveLength(1);
-      expect(t.socket().appends("commentary").some((e) => String(e.content).includes("could not be sent"))).toBe(false);
+      expect(t.socket().appends("commentary").some((e) => String(e.content).includes("couldn’t start that request"))).toBe(false);
       expect(t.socket().sent.filter((e) => e.type === "session.close")).toHaveLength(1);
       t.socket().receive({ type: "session.closed", reason: "close_requested" });
       expect(t.frames.at(-1)).toMatchObject({ status: "ended", endReason: "signed-out", error: LIVE_COPY.signedOut });
@@ -735,6 +735,24 @@ describe("LiveCallController relay", () => {
     expect(commentary[0]).toMatchObject({ delegation_id: "del_1", content: "You have two new emails. One is from Sam." });
     expect(t.socket().appends("thinking").some((e) => String(e.content).includes("Reading your inbox"))).toBe(true);
     expect(JSON.stringify(t.socket().sent)).not.toContain("Let me look.");
+  });
+
+  it.each([
+    ["Please leave the code in our chat", true],
+    ["把草稿发到聊天里", true],
+    ["What did you write in the chat yesterday?", false],
+    ["Write it in the chat and also read it aloud", false],
+    ["帮我写个聊天机器人", false],
+  ])("routes the answer to the requested medium: %s", async (request, writtenOnly) => {
+    const t = await live();
+    hear(t, request, 100);
+    await delegate(t, "del_1", 300);
+    const answer = "Here is the requested material.";
+    t.message({ id: "reply", text: answer, requestMessageId: "m1", turnTerminal: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.socket().appends("commentary").map((command) => command.content)).toEqual([
+      writtenOnly ? "My reply is in the chat." : answer,
+    ]);
   });
 
   it("rate-limits progress to one every 4 s", async () => {
@@ -1351,6 +1369,17 @@ describe("LiveCallController record", () => {
     }]);
     expect(recorded(t)[0]!.record.endedAt).toBeGreaterThanOrEqual(call.startedAt);
     expect(JSON.stringify(recorded(t))).not.toContain("calendar");
+  });
+
+  it("keeps the call summary and reports an incomplete text if writing the last page fails", async () => {
+    const t = setup({ recordCall: vi.fn(), recordTranscriptPage: () => { throw new Error("disk full"); } });
+    await t.controller.start({ auth: owner, ...BOT, client: "desktop", sdp: "a", keepTranscript: true });
+    t.socket().open();
+    t.socket().receive({ type: "session.input_transcript.delta", delta: "private detail", start_ms: 100, end_ms: 900 });
+    t.socket().drop();
+    expect(recorded(t)[0]?.record).toMatchObject({ transcriptKept: true, transcriptIncomplete: true });
+    expect(t.logs.at(-1)).toContain("errors=record");
+    expect(t.logs.join(" ")).not.toContain("private detail");
   });
 
   it("counts wall-clock seconds when OpenAI sent none", async () => {

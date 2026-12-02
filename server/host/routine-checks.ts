@@ -10,7 +10,7 @@ import { z } from "zod";
 import { writeFileAtomic } from "../atomic.ts";
 import { SourceError, type CalendarEvent, type ConnectedReads, type EmailHeader, type ReadApp, type ReadSession } from "../connected-reads.ts";
 import type { Routine, RoutineCheckResult, RoutineChecks, RoutineRun } from "../routines.ts";
-import type { CheckHold } from "../routine-check-pacing.ts";
+import { unreadForDay, type CheckHold } from "../routine-check-pacing.ts";
 import {
   clashes, emailSince, fingerprint, keepNewest, LOOKAHEAD_MS, mergeMeetings, nextMeetingDue, planMail, planMeetings, pruneMeetings, type MeetingRecord,
 } from "./check-plan.ts";
@@ -39,6 +39,7 @@ const pendingSchema = z.object({
 });
 const failureSchema = z.object({ since: at, count: z.number().int().min(1), signedOut: z.boolean().optional(), lastAt: at });
 const routineStateSchema = z.object({
+  accountSource: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   mailCursor: at.optional(),
   judged: z.array(id).max(MAX_JUDGED).optional(),
   meetings: z.record(id, z.object({ start: at, fingerprint: z.string().max(64), prepStartedAt: at.optional(), preppedAt: at.optional(), remindedAt: at.optional() })).optional(),
@@ -105,6 +106,13 @@ const addressOf = (from: string): string => (/<([^<>\s]+)>/.exec(from)?.[1] ?? f
 /** A read that failed; `severalAccounts` when it named one of the app's several connected accounts. */
 export interface ReadTrouble { app: ReadApp; signedOut: boolean; severalAccounts?: boolean }
 
+export interface RoutineReadSources {
+  key: string;
+  reads: ConnectedReads;
+  mayRead(app: ReadApp): boolean;
+  visibleRun(run: RoutineRun): boolean;
+}
+
 export function troubleSentence(trouble: ReadonlyArray<ReadTrouble>): string | undefined {
   if (!trouble.length) return undefined;
   const names = trouble.map((one) => appName[one.app]).join(" or ");
@@ -114,6 +122,7 @@ export function troubleSentence(trouble: ReadonlyArray<ReadTrouble>): string | u
 }
 
 export function createRoutineChecks(deps: RoutineChecksDeps): RoutineChecks & {
+  check(routine: Routine, context: { manual: boolean; hold?: CheckHold }, sources: RoutineReadSources): Promise<RoutineCheckResult>;
   /** Keeps a run's items: its answer was read, so every email and meeting it was given is settled, sorted or prepared
    * or not, and none is handed out again. */
   commit(key: string): void;
@@ -172,7 +181,7 @@ export function createRoutineChecks(deps: RoutineChecksDeps): RoutineChecks & {
     if (!owner) return;
     const [routineId, pending] = owner;
     const entry = of(routineId);
-    if (pending.replies.length) deps.sorted?.(routineId, pending.replies.length);
+    if (!entry.accountSource && pending.replies.length) deps.sorted?.(routineId, pending.replies.length);
     if (pending.mailCursor !== undefined) entry.mailCursor = Math.max(entry.mailCursor ?? 0, pending.mailCursor);
     if (pending.runsCursor !== undefined) entry.runsCursor = Math.max(entry.runsCursor ?? 0, pending.runsCursor);
     entry.judged = keepNewest([...new Set([...(entry.judged ?? []), ...pending.mail])], MAX_JUDGED);
@@ -189,10 +198,11 @@ export function createRoutineChecks(deps: RoutineChecksDeps): RoutineChecks & {
   /** A read that failed counts toward its app's failure streak, so the brief says so once and reads back off. */
   function failed(entry: RoutineState, app: ReadApp, error: unknown): ReadTrouble {
     const signedOut = error instanceof SourceError && error.signedOut;
-    const severalAccounts = error instanceof SourceError && error.severalAccounts;
+    const severalAccounts = !entry.accountSource && error instanceof SourceError && error.severalAccounts;
     const previous = entry.failures?.[app];
     entry.failures = { ...entry.failures, [app]: { since: previous?.since ?? now(), count: (previous?.count ?? 0) + 1, lastAt: now(), ...(signedOut ? { signedOut } : {}) } };
-    console.warn(`checks: could not read ${appName[app]}: ${error instanceof Error ? error.message : String(error)}`);
+    const detail = entry.accountSource ? "" : `: ${error instanceof Error ? error.message : String(error)}`;
+    console.warn(`checks: could not read ${appName[app]}${detail}`);
     return { app, signedOut, ...(severalAccounts ? { severalAccounts } : {}) };
   }
   const readsBackOff = (entry: RoutineState, app: ReadApp): boolean => {
@@ -203,8 +213,14 @@ export function createRoutineChecks(deps: RoutineChecksDeps): RoutineChecks & {
     if (entry.failures?.[app]) delete entry.failures[app];
   };
 
-  async function check(routine: Routine, context: { manual: boolean; hold?: CheckHold }): Promise<RoutineCheckResult> {
+  async function check(routine: Routine, context: { manual: boolean; hold?: CheckHold }, sources?: RoutineReadSources): Promise<RoutineCheckResult> {
+    const readFrom = sources?.reads ?? deps.reads;
+    const mayRead = sources?.mayRead ?? ((app: ReadApp) => deps.mayRead(routine.botId, app));
     const checks = routine.checks ?? [];
+    if (sources && of(routine.id).accountSource !== sources.key) {
+      for (const key of Object.keys(of(routine.id).pending ?? {})) handed.delete(key);
+      state.routines[routine.id] = { accountSource: sources.key };
+    }
     const entry = of(routine.id);
     const at = now();
     for (const [key, pending] of Object.entries(entry.pending ?? {})) {
@@ -213,7 +229,7 @@ export function createRoutineChecks(deps: RoutineChecksDeps): RoutineChecks & {
     }
     // The first check fixes where mail is watched from, so mail a failed read or run gave back is read again.
     if (checks.includes("mail")) entry.mailCursor ??= emailSince({ now: at });
-    const brief = routine.deliver === "brief";
+    const brief = !sources && routine.deliver === "brief";
     const aiAllowed = !context.hold && (routine.access !== "read-and-draft" || deps.fenced(routine.botId));
     const report: CheckReport = { routine, at };
     const trouble: ReadTrouble[] = [];
@@ -221,11 +237,16 @@ export function createRoutineChecks(deps: RoutineChecksDeps): RoutineChecks & {
     const pending: Omit<Pending, "at"> = { mail: [], prep: [], replies: [] };
     const held = new Set(Object.values(entry.pending ?? {}).flatMap((one) => [...one.mail, ...one.prep]));
     let wakeAt: number | undefined;
-    const apps = checks.includes("calendar") || checks.includes("mail") ? await deps.reads.connected().catch(() => null) : null;
-    const session = deps.reads.session();
+    const requiredApps: ReadApp[] = [];
+    if (checks.includes("calendar")) requiredApps.push("googlecalendar");
+    if (checks.includes("mail")) requiredApps.push("gmail");
+    const apps = requiredApps.length ? await readFrom.connected().catch(() => undefined) : null;
+    const session = readFrom.session();
     report.session = session;
-    const readable = (app: ReadApp): boolean => apps?.[app] === true && deps.mayRead(routine.botId, app) && !trouble.some((one) => one.app === app) &&
-      (context.manual || !readsBackOff(entry, app));
+    let readSource = false;
+    const configured = (app: ReadApp) => apps?.[app] === true && mayRead(app);
+    const readable = (app: ReadApp): boolean => configured(app) && !trouble.some((one) => one.app === app) &&
+      (context.manual || unreadForDay(routine.unreadSince, at) || !readsBackOff(entry, app));
     if (readable("gmail") && entry.address === undefined) {
       try { entry.address = await session.address(); } catch (error) { trouble.push(failed(entry, "gmail", error)); }
     }
@@ -233,6 +254,7 @@ export function createRoutineChecks(deps: RoutineChecksDeps): RoutineChecks & {
     if (checks.includes("calendar") && readable("googlecalendar")) {
       try {
         const meetings = mergeMeetings(await session.events(at - 60 * MINUTE, at + LOOKAHEAD_MS), entry.address);
+        readSource = true;
         succeeded(entry, "googlecalendar");
         entry.meetings = pruneMeetings(entry.meetings ?? {}, at);
         const records = entry.meetings;
@@ -268,6 +290,7 @@ export function createRoutineChecks(deps: RoutineChecksDeps): RoutineChecks & {
       try {
         const since = emailSince({ now: at, emailCursor: entry.mailCursor });
         const { emails, more } = await session.emails(since, MAIL_READ_LIMIT);
+        readSource = true;
         succeeded(entry, "gmail");
         const judged = new Set([...(entry.judged ?? []), ...held]);
         const plan = planMail({ now: at, emails, judged });
@@ -307,8 +330,9 @@ export function createRoutineChecks(deps: RoutineChecksDeps): RoutineChecks & {
     }
 
     if (checks.includes("runs")) {
+      readSource = true;
       const since = entry.runsCursor ?? routine.createdAt;
-      const finished = deps.runs().filter((run) => run.routineId !== routine.id && run.finishedAt !== undefined && run.finishedAt > since && ["completed", "failed", "missed"].includes(run.status));
+      const finished = deps.runs().filter((run) => (!sources || sources.visibleRun(run)) && run.routineId !== routine.id && run.finishedAt !== undefined && run.finishedAt > since && ["completed", "failed", "missed"].includes(run.status));
       if (brief) {
         report.runs = finished;
         entry.runsCursor = at;
@@ -323,7 +347,7 @@ export function createRoutineChecks(deps: RoutineChecksDeps): RoutineChecks & {
     let run: RoutineCheckResult["run"];
     const work = brief ? items.mail.length + items.prep.length : items.mail.length + items.prep.length + items.runs.length;
     if (work > 0) {
-      const key = `chk-${randomUUID()}`;
+      const key = sources ? `chk-${sources.key}-${randomUUID()}` : `chk-${randomUUID()}`;
       entry.pending = { ...entry.pending, [key]: { at, ...pending } };
       handed.set(key, { mail: items.mail, prep: items.prep.map(({ key: meeting, event }) => ({ key: meeting, event })) });
       run = {
@@ -335,8 +359,11 @@ export function createRoutineChecks(deps: RoutineChecksDeps): RoutineChecks & {
     }
     save();
     if (brief) await deps.report(report);
-    const sentence = troubleSentence(trouble);
-    return { ...(run ? { run } : {}), ...(sentence ? { trouble: sentence } : {}), ...(wakeAt !== undefined ? { wakeAt } : {}) };
+    const appRead = !readSource && requiredApps.length
+      ? apps !== undefined && !requiredApps.some(configured) ? "setup-incomplete" : "unavailable"
+      : undefined;
+    const sentence = troubleSentence(trouble) ?? (appRead ? "I couldn't read the connected apps for this routine." : undefined);
+    return { ...(run ? { run } : {}), ...(sentence ? { trouble: sentence } : {}), ...(appRead ? { appRead } : {}), ...(wakeAt !== undefined ? { wakeAt } : {}) };
   }
 
   function settled(run: RoutineRun): void {
@@ -360,7 +387,7 @@ export function createRoutineChecks(deps: RoutineChecksDeps): RoutineChecks & {
       save();
     },
     items: (key) => handed.get(key) ?? null,
-    address: () => Object.values(state.routines).find((entry) => entry.address)?.address,
+    address: () => Object.values(state.routines).find((entry) => !entry.accountSource && entry.address)?.address,
     pendingKeys: () => Object.values(state.routines).flatMap((entry) => Object.keys(entry.pending ?? {})),
     forget(routineId) {
       if (!state.routines[routineId]) return;

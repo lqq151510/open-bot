@@ -41,7 +41,8 @@ import { canUseMcpServer } from "../../shared/tool-scope.ts";
 import { assertToolScopeSupported } from "../../shared/tool-scope-support.ts";
 import { newEventId, newId } from "../contracts.ts";
 import { askInputSummary, commandSummary, toolDetailPreview } from "../tool-summary.ts";
-import { classifyError, computeBackoff, interruptibleDelay, RETRY_MAX_ATTEMPTS, USAGE_LIMIT } from "./retry.ts";
+import { classifyError, computeBackoff, interruptibleDelay, isContextOverflow, RETRY_MAX_ATTEMPTS, USAGE_LIMIT } from "./retry.ts";
+import { noticeFailure } from "../chat-notices.ts";
 import { claudeApiError, claudeApiErrorMessage, claudeLimitError, claudeLimitFacts, claudeLimitRefusal, claudeUsageLimit, claudeVersionTooOld, type ClaudeLimit } from "./claude-limits.ts";
 import { createOrgModelBlocks, modelSwapNotice, withOrgBlocks } from "./claude-model-access.ts";
 import { engineHomes } from "../engine-homes/engine-homes.ts";
@@ -849,6 +850,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
         updateRequired?: boolean;
         limit?: ClaudeLimit | null;
         limitReached?: boolean;
+        contextOverflow?: boolean;
         explained?: boolean;
         stopRequested?: boolean;
         /** Steer uuids no model call has taken in yet. Without --replay-user-messages the CLI never
@@ -1515,7 +1517,9 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
             }
             if ((o.is_api_error_message === true || typeof o.error === "string") && text.trim()) {
               if (session.turn) session.turn.explained = true;
-              if (!session.turn?.stopRequested) emit({ ...base(threadId, currentTurnId()), type: "runtime.error", ...claudeApiError(o, text) });
+              const overflow = isContextOverflow(`${o.error ?? ""} ${text}`);
+              if (session.turn && overflow) session.turn.contextOverflow = true;
+              if (!session.turn?.stopRequested) emit({ ...base(threadId, currentTurnId()), type: "runtime.error", ...(overflow ? noticeFailure("chat.notice.contextOverflow") : claudeApiError(o, text)) });
               break;
             }
             if (text.trim()) {
@@ -1578,17 +1582,20 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
           case "result": {
             // A synthetic task-notification completion is not the submitted user turn's result.
             if (o.origin?.kind === "task-notification") break;
+            const t = session.turn;
+            const error = o.is_error === true ? claudeResultError(o) : "";
+            const overflow = t?.contextOverflow || Boolean(error && isContextOverflow(`${o.api_error ?? ""} ${error}`));
             // After a long idle 2.1.295 answers a --resume it no longer has with an error result ("No
             // conversation found with session ID …") and stays up; end it so its close rebuilds once.
-            if (o.is_error === true && sessionId && !session.sawInit && session.turn && !session.turn.settled) {
+            if (!overflow && o.is_error === true && sessionId && !session.sawInit && t && !t.settled) {
               closeSession(threadId, "resume refused");
               break;
             }
             if (o.is_error === true && !session.turn?.authFailed && (session.turn?.limit ||
                 o.api_error === "usage_limit_reached" || USAGE_LIMIT.test(String(o.result ?? "")))) reachLimit(o, o.result);
-            if (o.is_error === true && session.turn && !session.turn.settled && !session.turn.explained && !session.turn.stopRequested) {
-              session.turn.explained = true;
-              emit({ ...base(threadId, currentTurnId()), type: "runtime.error", message: claudeResultError(o) });
+            if (error && t && !t.settled && !t.explained && !t.stopRequested) {
+              t.explained = true;
+              emit({ ...base(threadId, currentTurnId()), type: "runtime.error", ...(overflow ? noticeFailure("chat.notice.contextOverflow") : { message: error }) });
             }
             if (!config.managed) void orgBlocks.refresh();
             // result.usage is per turn "in streaming-input sessions" (2.1.282) even on a retained
@@ -1600,18 +1607,13 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
               output: o.usage?.output_tokens || 0,
             });
             const native: NativeTurnResult = {
-              ok: o.is_error !== true,
+              ok: o.is_error !== true && !overflow,
                 // An error result's stop_reason ("stop_sequence" or none) says nothing; its
                 // terminal_reason ("api_error") or subtype ("error_during_execution") does.
-              stopReason: session.turn?.authFailed
-                ? "auth_required"
-                : session.turn?.limitReached
-                  ? "quota"
-                  : session.turn?.updateRequired
-                    ? "update_required"
-                    : o.is_error === true
-                      ? o.terminal_reason ?? (typeof o.subtype === "string" && o.subtype !== "success" ? o.subtype : null) ?? o.stop_reason ?? null
-                      : o.stop_reason ?? o.terminal_reason ?? null,
+              stopReason: overflow ? "context_overflow" : t?.authFailed ? "auth_required" : t?.limitReached ? "quota"
+                : t?.updateRequired ? "update_required"
+                  : error ? o.terminal_reason ?? (typeof o.subtype === "string" && o.subtype !== "success" ? o.subtype : null) ?? o.stop_reason ?? null
+                    : o.stop_reason ?? o.terminal_reason ?? null,
               cost: o.total_cost_usd ?? null,
               ...(o.usage
                 ? {
@@ -1625,7 +1627,6 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
                   }
                 : {}),
             };
-            const t = session.turn;
             // queued_turn_count ("greater than 0 means at least one more user turn (and result)
             // follows", 2.1.282) misses a stdin steer not yet queued: it said 0 and the CLI ran the
             // message 58 ms later. So 0 decides nothing.
@@ -1709,9 +1710,10 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
           const retry = retryState.get(threadId) ?? { attempt: 0, cancelled: false };
           const message = `claude exited ${code} before result${session.stderr ? `: ${session.stderr.trim().slice(-300)}` : ""}`;
           const verdict = classifyError({ exitCode: code, stderr: message });
+          const overflow = session.turn.contextOverflow || verdict.reason === "context_overflow";
           const endedBeforeTurn = session.turn.awaitingInit === true;
           if (
-            !retry.cancelled &&
+            !retry.cancelled && !overflow &&
             (endedBeforeTurn || (
               code !== 0 &&
               verdict.transient &&
@@ -1796,7 +1798,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
             promptSubmitted: session.sawInit,
             producedOutput: session.turn.sawStreamDelta,
           });
-          if (mayReplay(resumeFailure) && !retry.cancelled) {
+          if (mayReplay(resumeFailure) && !retry.cancelled && !overflow) {
             const recovery = recoveryPromptFor({
               recoveryText: turn.recoveryText,
               currentText: turn.text,
@@ -1837,12 +1839,12 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
             return;
           }
           retryState.delete(threadId);
-          emit({
+          if (!overflow || !session.turn.explained) emit({
             ...base(threadId, currentTurnId()),
             type: "runtime.error",
-            message,
+            ...(overflow ? noticeFailure("chat.notice.contextOverflow") : { message }),
           });
-          settle(false, "exit_before_result");
+          settle(false, overflow ? "context_overflow" : "exit_before_result");
         }
         if (session.idleTimer) clearTimeout(session.idleTimer);
         session.broker?.close();

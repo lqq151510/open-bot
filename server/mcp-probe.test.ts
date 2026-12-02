@@ -86,7 +86,7 @@ describe("custom MCP probe", () => {
       args: ["--experimental-strip-types", fakeServer],
       env: { FAKE_MCP_MODE: "silent" },
       enabled: false,
-    }, 100)).resolves.toEqual({ ok: false, error: "The server did not answer in time.", reason: "timeout" });
+    }, 100)).resolves.toEqual({ ok: false, error: "The server did not answer in time.", reason: "timeout", startupIssue: "timeout" });
   });
 
   it("lists a command's Whop-sized catalog and says how many tools it has", async () => {
@@ -114,7 +114,7 @@ describe("custom MCP probe", () => {
     expect(probe.done).toBe(false);
     await vi.advanceTimersByTimeAsync(1);
     await untilReal(() => probe.done);
-    expect(probe.value).toEqual({ ok: false, error: "The server did not answer in time.", reason: "timeout" });
+    expect(probe.value).toEqual({ ok: false, error: "The server did not answer in time.", reason: "timeout", startupIssue: "timeout" });
   });
 
   it("stops a probe when its caller disconnects", async () => {
@@ -136,10 +136,51 @@ describe("custom MCP probe", () => {
       env: { SECRET_TOKEN: "never-render-this" },
       enabled: false,
     }, 100);
-    expect(result.ok).toBe(false);
+    expect(result).toMatchObject({ ok: false, startupIssue: "command-not-found" });
     expect(JSON.stringify(result)).not.toContain("SECRET_TOKEN");
     expect(JSON.stringify(result)).not.toContain("never-render-this");
     expect(JSON.stringify(result)).not.toContain("/definitely/missing");
+  });
+
+  it.skipIf(process.platform === "win32")("distinguishes an existing command with no execute permission", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omb-probe-permissions-"));
+    try {
+      const command = join(dir, "not-executable");
+      writeFileSync(command, "#!/bin/sh\nexit 0\n", { mode: 0o600 });
+      await expect(probeMcpServer({ command, args: [], env: {}, enabled: false }, 2_000)).resolves.toMatchObject({
+        ok: false, startupIssue: "not-executable",
+      });
+    } finally { await removeTempDir(dir); }
+  });
+
+  it("keeps a missing working directory distinct from a missing command", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omb-probe-cwd-"));
+    try {
+      await expect(probeMcpServer({
+        command: process.execPath, args: [fakeServer], env: {}, enabled: false,
+      }, 2_000, undefined, { asBot: { cwd: join(dir, "missing") } })).resolves.toMatchObject({
+        ok: false, startupIssue: "unknown",
+      });
+    } finally { await removeTempDir(dir); }
+  });
+
+  it("reports an early process exit without its stderr, code, or arguments", async () => {
+    const result = await probeMcpServer({
+      command: process.execPath, args: ["-e", "console.error(process.env.FIXTURE_PRIVATE); process.exitCode = 2;"],
+      env: { FIXTURE_PRIVATE: "do-not-return-fixture-stderr" }, enabled: false,
+    }, 2_000);
+    expect(result).toEqual({ ok: false, error: "The server stopped before the MCP handshake finished.", startupIssue: "exited" });
+  });
+
+  it("reports a malformed response to tools/list as a protocol issue", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omb-probe-protocol-"));
+    try {
+      const file = join(dir, "tools.json");
+      writeFileSync(file, "{}");
+      await expect(probeMcpServer({
+        command: process.execPath, args: ["--experimental-strip-types", fakeServer], env: { FAKE_MCP_TOOLS_FILE: file }, enabled: false,
+      }, 2_000)).resolves.toEqual({ ok: false, error: "The command did not return a valid MCP response.", startupIssue: "protocol" });
+    } finally { await removeTempDir(dir); }
   });
 
   it("redacts a configured value even if a server echoes it in tool metadata", async () => {

@@ -26,12 +26,13 @@ const until = async (check, what, ms = 5000) => {
  * Chrome. `registered`: the lent computers it knows, which a restart forgets. */
 function cloudHome({ link = true, chrome = false } = {}) {
   const json = (value, status = 200) => ({ ok: status < 400, status, headers: { get: () => null }, body: (async function* () { yield Buffer.from(JSON.stringify(value)); })() });
-  const state = { environmentId: randomUUID(), sessionId: randomUUID(), connects: [], polls: 0, disconnects: 0, calls: [], registered: new Set() };
+  const state = { environmentId: randomUUID(), sessionId: randomUUID(), sessionActive: true, connects: [], polls: 0, disconnects: 0, calls: [], registered: new Set() };
   state.fetch = async (url, init) => {
     const route = new URL(url).pathname;
     state.calls.push(route);
-    if (route === "/api/auth/session") return json({ kind: "session", id: state.sessionId, scopes: ["admin", "client"], cloudHome: true });
     if (route === "/.well-known/openbot/environment") return json({ environmentId: state.environmentId, capabilities: { sharedComputers: true, lendingDetails: true, ...(link ? { deviceLink: true } : {}), ...(chrome ? { myChromeLink: true } : {}) } });
+    if (!state.sessionActive) return json({ error: "Session ended" }, 401);
+    if (route === "/api/auth/session") return json({ kind: "session", id: state.sessionId, scopes: ["admin", "client"], cloudHome: true });
     const body = init?.body ? JSON.parse(init.body) : {};
     if (route === "/api/shared-computers/connect") { state.connects.push(body); state.registered.add(body.id); return json({ ok: true }); }
     if (route.endsWith("/poll")) {
@@ -54,7 +55,7 @@ function fakeSockets(accept = () => true) {
     constructor(url, init) {
       this.url = url; this.headers = init?.headers ?? {}; this.sent = []; this.closed = false;
       made.push(this);
-      setImmediate(() => { if (this.closed) return; if (accept(url)) this.onopen?.(); else this.end(1006, ""); });
+      setImmediate(() => { if (this.closed) return; if (accept(url, this.headers)) this.onopen?.(); else this.end(1006, ""); });
     }
     send(frame) { this.sent.push(frame); }
     close() { this.end(1000, ""); }
@@ -69,11 +70,12 @@ const SIGNED_IN = Object.freeze({ status: "connected", accountId: "acct_1", orig
 /** `myCloud`: this app knows which saved server is My Cloud and that it is the person's own, as the desktop app does, so
  * it lends itself to it by itself (its home folder doesn't exist here, so no folder). `signIn`: the verified Cloud sign-in
  * it starts with. */
-async function fixture(t, { link = true, chrome = false, adminWord = null, myCloud = false, signIn = SIGNED_IN } = {}) {
+async function fixture(t, { link = true, chrome = false, adminWord = null, myCloud = false, signIn = SIGNED_IN, reconnect } = {}) {
   const dir = await realpath(await mkdtemp(path.join(tmpdir(), "omb-use-my-mac-")));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const home = cloudHome({ link, chrome });
-  const sockets = fakeSockets((url) => home.registered.has(new URL(url).pathname.split("/")[3]));
+  const sockets = fakeSockets((url, headers) => home.sessionActive && home.registered.has(new URL(url).pathname.split("/")[3])
+    && (!reconnect || headers.cookie === `omb_session_fixture=${home.sessionId}`));
   let word = adminWord;
   let account = signIn;
   const power = createCloudPowerGate({ power: () => word, holdMs: 60_000 });
@@ -83,7 +85,8 @@ async function fixture(t, { link = true, chrome = false, adminWord = null, myClo
   const make = () => createComputerSharing({
     file, fetch: home.fetch, environments: () => [env], enabled: async () => false, ...(myCloud ? { myCloud: () => env, ownClouds: () => [env] } : {}),
     cloud: () => account, home: path.join(dir, "home"), cuaConnection: async () => null,
-    power, WebSocket: sockets.FakeSocket, linkHeaders: () => ({ cookie: "omb_session_fixture=token" }), onChange: (summary) => summaries.push(summary),
+    power, WebSocket: sockets.FakeSocket, linkHeaders: () => ({ cookie: `omb_session_fixture=${reconnect ? home.sessionId : "token"}` }), onChange: (summary) => summaries.push(summary),
+    ...(reconnect ? { reconnect: (origin) => reconnect(origin, home) } : {}),
     egress: {
       interfaces: () => ({}),
       resolve: async (host) => [{ address: host.startsWith("lan.") ? "192.168.1.1" : "93.184.215.14", family: 4 }],
@@ -165,6 +168,33 @@ test("the tray reads In use while My Cloud's browsing goes through this computer
   await until(() => summaries.at(-1)?.busy?.action === "internet", "In use");
   assert.equal(summaries.at(-1).busy.env, env.id);
   assert.deepEqual(summaries.at(-1).using, ["My Cloud"], "the menu bar names the Cloud browsing through this computer");
+  socket.end(1006, "");
+  await until(() => summaries.at(-1).busy === null, "Idle as soon as the link drops");
+  await until(() => sockets.made.length === 2 && sharing.cloudState(env).link === "on", "a new device link without traffic");
+  assert.equal(summaries.at(-1).busy, null);
+  assert.deepEqual(summaries.at(-1).using, []);
+});
+
+test("an expired cloud session refreshes through the account and restores the same internet grant", async (t) => {
+  const calls = [];
+  const { home, sockets, sharing } = await fixture(t, { reconnect: (origin, target) => {
+    calls.push(origin);
+    target.sessionId = randomUUID();
+    target.sessionActive = true;
+    target.registered.clear();
+    return true;
+  } });
+  await sharing.saveCloud(env, { folders: [], screen: false, internet: true });
+  await until(() => sockets.open().length === 1 && sharing.cloudState(env).link === "on", "the original link");
+  const before = sockets.made[0].headers;
+  home.sessionActive = false;
+  sockets.made[0].end(4002, "lending ended");
+  await until(() => home.connects.length === 2 && sockets.open().length === 1 && sharing.cloudState(env).link === "on", "the refreshed link");
+  assert.deepEqual(calls, [ORIGIN]);
+  assert.equal(home.connects[1].id, home.connects[0].id);
+  assert.equal(home.connects[1].internet, true);
+  assert.notEqual(sockets.made.at(-1).headers.cookie, before.cookie);
+  assert.equal(sockets.made.at(-1).headers["x-omb-computer-secret"], before["x-omb-computer-secret"]);
 });
 
 test("each site opened through this computer is in its activity, refused ones too, once per site and outcome every 10 minutes", async (t) => {

@@ -162,6 +162,9 @@ describe("what a move-in may write", () => {
     expect((await put("routine:r-new", { id: "r-new", botId: SCOUT, target: "bot" })).body).toMatchObject({ record: { resultsThreadId: "my-main" } });
     starters.set(`${SCOUT}-results`, adaKey);
     expect((await put("routine:r-new", { id: "r-new", botId: SCOUT, target: "bot", resultsThreadId: `${SCOUT}-results` })).body).toMatchObject({ record: { resultsThreadId: `${SCOUT}-results` } });
+    const pageWatch = { id: "r-new", botId: SCOUT, target: "bot", pageWatch: {} };
+    expect((await put("routine:r-new", { ...pageWatch, sourceThreadId: "other-main" })).answer?.status).toBe(403);
+    expect((await put("routine:r-new", { ...pageWatch, sourceThreadId: `${SCOUT}-results` })).out).toBe(PASS);
     expect((await put("routine:r-new", { id: "r-new", botId: SCOUT, target: "bot", resultsThreadId: "other-main" })).body, "never another bot's conversation").toMatchObject({ record: { resultsThreadId: "my-main" } });
     expect((await put("routine:r-other", { id: "r-other", botId: SCOUT, target: "bot" })).answer?.status, "another bot's routine id").toBe(403);
     expect((await put("routine:r-new", { id: "r-new", botId: OTHER, target: "bot" })).answer?.status).toBe(403);
@@ -199,9 +202,11 @@ describe("what a move-in may write", () => {
   it("switches on its own routines at the end, ends every sign-in that moved it, and takes nothing after", async () => {
     const { moveIn, routines, revoked } = await moving();
     routines.push({ id: "r-new", botId: SCOUT, enabled: false, target: "bot" });
-    const done = await call(moveIn.routes, "POST", `/api/team-move-in/${SCOUT}/done`, moveInSession(), { v: 1, on: ["routine:r-new", "routine:r-other", "webhook:w1"] });
+    const pageWatch = { id: "watch", botId: SCOUT, enabled: false, target: "bot", pageWatch: {} };
+    routines.push(pageWatch);
+    const done = await call(moveIn.routes, "POST", `/api/team-move-in/${SCOUT}/done`, moveInSession(), { v: 1, on: ["routine:r-new", "routine:r-other", "routine:watch", "webhook:w1"] });
     expect(done.answer).toEqual({ status: 200, body: { v: 1, switched: 1 } });
-    expect(routines.map((routine) => [routine.id, routine.enabled])).toEqual([["r-scout", false], ["r-other", false], ["r-new", true]]);
+    expect(routines.map((routine) => [routine.id, routine.enabled])).toEqual([["r-scout", false], ["r-other", false], ["r-new", true], ["watch", false]]);
     expect(revoked).toEqual([SCOUT]);
     expect(moveIn.list()[SCOUT]?.state).toBe("done");
     expect((await call(moveIn.guard, "PATCH", `/api/bots/${SCOUT}`, moveInSession(), { soul: "late" })).answer?.status).toBe(403);

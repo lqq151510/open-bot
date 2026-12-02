@@ -1,8 +1,41 @@
-// Never holds anything said on a call beyond the requests the bot already received.
 // steer-queue.ts imports this at runtime, so it stays light: store and title machinery arrive as injected deps.
 import { liveCallRowText } from "../shared/live-call.ts";
 import type { LiveCallRecord } from "../shared/wire.ts";
 import type { Message } from "./store.ts";
+
+const TRANSCRIPT_PAGE_CHARS = 4_000;
+
+export class KeptCallTranscript {
+  private page = "";
+  private previous: "user" | "bot" | null = null;
+  private save: (page: string) => void;
+
+  constructor(save: (page: string) => void) {
+    this.save = save;
+  }
+
+  add(speaker: "user" | "bot", delta: unknown): void {
+    if (typeof delta !== "string" || !delta) return;
+    const label = speaker === "user" ? "User: " : "Bot: ";
+    if (this.previous !== speaker) {
+      if (this.page.length + label.length + 3 > TRANSCRIPT_PAGE_CHARS) this.flush();
+      this.page += (this.page ? "\n" : "") + label;
+    }
+    this.previous = speaker;
+    for (const point of delta) {
+      if (this.page.length + point.length > TRANSCRIPT_PAGE_CHARS) {
+        this.flush();
+        this.page = label;
+      }
+      this.page += point;
+    }
+  }
+
+  flush(): void {
+    if (this.page.trim()) this.save(this.page);
+    this.page = "";
+  }
+}
 
 export function spokenLineFields(
   via: "api" | "call" | undefined,

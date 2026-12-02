@@ -68,6 +68,12 @@ describe("workspace backup data boundary", () => {
     for (const path of ["connected-apps-installation.json.md", "workspaces/bot/connected-apps-installation.json"]) expect(excludedWorkspaceAuthPath(path)).toBe(false);
   });
 
+  it("keeps pending private routine notices on their Team Cloud", () => {
+    expect(excludedWorkspaceAuthPath("team-share-routines.json")).toBe(true);
+    expect(excludedWorkspaceAuthPath("team-share-routines.json.4242.05a7b3e0-1234-4abc-8def-0123456789ab.tmp")).toBe(true);
+    expect(excludedWorkspaceAuthPath("workspaces/bot/team-share-routines.json")).toBe(false);
+  });
+
   it("never exports or restores MCP sign-in tokens", () => {
     for (const path of ["mcp-oauth.json", "mcp-oauth.json.4242.05a7b3e0-1234-4abc-8def-0123456789ab.tmp"]) expect(excludedWorkspaceAuthPath(path)).toBe(true);
     for (const path of ["mcp-oauth.json.md", "workspaces/bot/mcp-oauth.json"]) expect(excludedWorkspaceAuthPath(path)).toBe(false);

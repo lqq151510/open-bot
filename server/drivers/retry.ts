@@ -20,6 +20,7 @@ export type TerminalReason =
   | "quota"
   | "unknown_model"
   | "invalid_request"
+  | "context_overflow"
   | "not_found"
   | ProviderErrorCode
   | "terminal_exit"
@@ -51,7 +52,14 @@ const TRANSIENT_PATTERNS: Array<{ pattern: RegExp; reason: TransientReason }> = 
  * answer in Chinese: "API key 额度已用完", "配额已用完", "余额不足". */
 export const USAGE_LIMIT = /\busage limit\b|\bhit your (?:(?!rate\b)[\w'’-]+ ){0,3}(?:limit|budget)\b|\b(?:weekly|daily|monthly|subscription|usage|session|5-hour) limit reached\b|\bout of (?:usage(?: credits)?|extra usage|credits)\b|(?:额度|配额|用量|余额)(?:已|被)?(?:用完|用尽|耗尽|不足|超限)|(?:已达|超出)(?:使用)?上限/i;
 
+const CONTEXT_OVERFLOW = /\b(?:context_(?:length_exceeded|window_exceeded|overflow)|ContextWindowExceeded|maximum context length is [\d,]+ tokens|context window (?:token )?limit (?:reached|exceeded)|(?:input |the )?prompt (?:is too long|exceeds the max(?:imum)? tokens for this model)|(?:exceed(?:s|ed)?|larger than) (?:the )?(?:(?:model's|maximum) )?context (?:window|length)|context (?:window|length) (?:is |was )?exceeded)\b/i;
+
+export function isContextOverflow(text: string): boolean {
+  return CONTEXT_OVERFLOW.test(text);
+}
+
 const TERMINAL_PATTERNS: Array<{ pattern: RegExp; reason: TerminalReason }> = [
+  { pattern: CONTEXT_OVERFLOW, reason: "context_overflow" },
   {
     pattern: /\b(?:40[13]|unauthorized|forbidden|invalid api key|missing bearer|authentication required|not logged in|logged out)\b/i,
     reason: "auth",

@@ -11,10 +11,14 @@ import type { UsageTrigger } from "./usage-ledger.ts";
 import { ensureMemoryIndex } from "./message-db-memory-index.ts";
 import { attentionSelect } from "./message-db-attention.ts";
 import { MessageSearchWorker } from "./message-search-worker.ts";
+import { createLiveTranscriptQueries } from "./live-transcript-query.ts";
 import { createMessagePageQueries } from "./message-page-query.ts";
-import { searchMessagesInDatabase, type SearchHit } from "./message-search-query.ts";
+import {
+  CJK_TEXT, conversationQuery, PEER_NOTE_HEAD_CHARS, rangeClause, recallMessagesInDatabase, recentQuestionChoicesInDatabase, searchMessagesInDatabase,
+  selectedQuestionText, SNIPPET_TOKENS, type RecallRange, type SearchHit,
+} from "./message-search-query.ts";
 import type { Notification, NotificationLogEntry } from "../shared/notification.ts";
-export type { SearchHit } from "./message-search-query.ts";
+export type { RecallRange, SearchHit } from "./message-search-query.ts";
 
 const DB_FILE = () => join(DATA_DIR, "messages.db");
 /** The rows the Today page reads, and among them the failed tool calls. JSON.stringify escapes every quote inside a
@@ -63,6 +67,15 @@ function open(): DatabaseSync {
     CREATE INDEX IF NOT EXISTS messages_work_at ON messages(kind, at) WHERE ${WORK_KINDS};
     CREATE INDEX IF NOT EXISTS messages_cards_at ON messages(kind, at) WHERE ${CARD_KINDS};
     CREATE INDEX IF NOT EXISTS messages_failed_at ON messages(at) WHERE ${FAILED_CALL};
+    CREATE TABLE IF NOT EXISTS live_transcript_pages (
+      thread_id TEXT NOT NULL,
+      call_id TEXT NOT NULL,
+      page INTEGER NOT NULL,
+      id TEXT NOT NULL UNIQUE,
+      at INTEGER NOT NULL,
+      text TEXT NOT NULL,
+      PRIMARY KEY (thread_id, call_id, page)
+    );
     CREATE TABLE IF NOT EXISTS thread_state (
       thread_id TEXT PRIMARY KEY,
       active_leaf_id TEXT
@@ -399,6 +412,15 @@ export function readMessage(threadId: string, messageId: string): Message | null
   return row ? rowToMessage(row as { json: string }) : null;
 }
 
+export function outgoingDraftForSource(threadId: string, sourceKey: string): Message | null {
+  const row = db().prepare("SELECT json FROM messages WHERE thread_id = ? AND kind = 'text' AND text IS NULL AND json_extract(json, '$.outgoingDraft.sourceKey') = ? LIMIT 1").get(threadId, sourceKey);
+  return row ? JSON.parse(String(row.json)) as Message : null;
+}
+
+export function interruptedOutgoingDrafts(): Array<{ threadId: string; messageId: string }> {
+  return db().prepare("SELECT thread_id AS threadId, id AS messageId FROM messages WHERE kind = 'text' AND text IS NULL AND json_extract(json, '$.outgoingDraft.status') = 'sending'").all() as Array<{ threadId: string; messageId: string }>;
+}
+
 export interface ThreadTailRows extends ThreadRows {
   hasMore?: boolean;
 }
@@ -452,7 +474,12 @@ export function importThread(threadId: string, messages: Message[], activeLeafId
       throw new Error("Cannot import over an existing conversation");
     }
     const insert = relinked && database.prepare("INSERT INTO messages (thread_id, id, at, role, kind, text, json) VALUES (?, ?, ?, ?, ?, ?, ?)");
-    for (const message of messages) {
+    for (const source of messages) {
+      let message = source;
+      if (source.call?.transcriptKept && !callTranscriptPage(threadId, source.call.callId, 1)) {
+        const { transcriptKept: _kept, transcriptIncomplete: _incomplete, ...summary } = source.call;
+        message = { ...source, call: summary };
+      }
       if (insert) insert.run(threadId, message.id, message.at, message.role, message.kind, message.text ?? null, JSON.stringify(message));
       else insertMessage(threadId, message);
     }
@@ -663,6 +690,7 @@ export function deleteThreads(threadIds: readonly string[], beforeCommit?: () =>
   if (threadIds.length === 0 && !beforeCommit) return;
   writeFollowups((connection) => {
     const statements = [
+      connection.prepare("DELETE FROM live_transcript_pages WHERE thread_id = ?"),
       connection.prepare("DELETE FROM chat_followups WHERE thread_id = ?"),
       connection.prepare("DELETE FROM messages WHERE thread_id = ?"),
       connection.prepare("DELETE FROM thread_state WHERE thread_id = ?"),
@@ -724,25 +752,22 @@ function peerAuthor(peerName: string | null, text: string): string | null {
   return peerName ?? peerProvenanceAuthor(text);
 }
 
-const PEER_NOTE_HEAD_CHARS = 160;
-
 const STOP_WORDS = new Set(
   "a an and are as at be by did do for from had has have how i in is it its of on or that the this to was we were what when where which who why with you your".split(" "),
 );
 
-/** Quote every token so FTS5 searches `AND`, `NOT`, `*`, `:` literally instead of parsing them. */
-function ftsQuery(query: string, mode: SearchMode = "all"): string | null {
-  const tokens = query
-    .split(/\s+/)
-    .map((token) => token.replace(/"/g, "").trim())
-    .filter(Boolean);
-  if (!tokens.length) return null;
+function allRecallTerms(query: string): string[] {
+  const tokens = query.split(/\s+/).map((token) => token.replace(/"/g, "").trim()).filter(Boolean);
   const content = tokens.filter((token) => !STOP_WORDS.has(token.toLowerCase()));
-  if (mode === "any") {
-    const terms = recallTerms(query).map(recallMatchTerm).filter(Boolean);
-    return terms.length ? terms.join(" OR ") : null;
-  }
-  return (content.length ? content : tokens).map((token) => `"${token}"`).join(" ");
+  return content.length ? content : tokens;
+}
+
+/** Quote every token so FTS5 searches AND, NOT, *, and : literally. */
+function ftsQuery(query: string, mode: SearchMode = "all", literalTerms?: ReadonlySet<string>): string | null {
+  const terms = mode === "any"
+    ? recallTerms(query).map(recallMatchTerm).filter(Boolean)
+    : allRecallTerms(query).filter((term) => !literalTerms?.has(term)).map((term) => `"${term}"`);
+  return terms.length ? terms.join(mode === "any" ? " OR " : " ") : null;
 }
 
 /** FTS5's unicode61 tokenizer cannot tell "-10" from "10" or "c++" from "c", even quoted, so punctuation terms are skipped. */
@@ -771,7 +796,8 @@ export function recallTerms(query: string): string[] {
   return out.slice(0, 16);
 }
 
-const SNIPPET_TOKENS = 48;
+export const { saveCallTranscriptPage, callTranscriptPage, findCallTranscriptPages, readCallTranscriptPage } =
+  createLiveTranscriptQueries(prepared, (query) => allRecallTerms(conversationQuery(query)));
 
 export function readMessageText(
   threadId: string,
@@ -786,7 +812,11 @@ export function readMessageText(
     .get(threadId, messageId) as
     | { at: number; role: string; text: string; from_name: string | null; peer_name: string | null }
     | undefined;
-  if (!row) return null;
+  if (!row) {
+    const message = readMessage(threadId, messageId);
+    const text = message ? selectedQuestionText(message, "read") : null;
+    return message && text ? { threadId, messageId, at: message.at, role: message.role, text } : null;
+  }
   const peer = peerAuthor(row.peer_name, row.text);
   return {
     threadId,
@@ -799,51 +829,14 @@ export function readMessageText(
   };
 }
 
-export interface RecallRange {
-  since?: number;
-  until?: number;
-}
-
-function rangeClause(range: RecallRange | undefined, column: string): { sql: string; params: number[] } {
-  const parts: string[] = [];
-  const params: number[] = [];
-  if (range?.since !== undefined) {
-    parts.push(`${column} >= ?`);
-    params.push(range.since);
-  }
-  if (range?.until !== undefined) {
-    parts.push(`${column} <= ?`);
-    params.push(range.until);
-  }
-  return { sql: parts.map((part) => ` AND ${part}`).join(""), params };
-}
-
 export function recallMessages(query: string, threadIds: readonly string[], limit = 12, range?: RecallRange, mode: SearchMode = "all"): RecallHit[] {
-  const match = ftsQuery(query, mode);
-  if (!match || !threadIds.length) return [];
-  const placeholders = threadIds.map(() => "?").join(", ");
-  const window = rangeClause(range, "m.at");
-  const rows = db()
-    .prepare(
-      "SELECT m.thread_id, m.id, m.at, m.role, m.kind, json_extract(m.json, '$.from.name') AS from_name, " +
-        `json_extract(m.json, '$.peerAsk.name') AS peer_name, substr(m.text, 1, ${PEER_NOTE_HEAD_CHARS}) AS head, ` +
-        `snippet(messages_fts, 0, '[', ']', '…', ${SNIPPET_TOKENS}) AS snippet ` +
-        "FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid " +
-        `WHERE messages_fts MATCH ? AND m.kind IN ('text', 'digest') AND m.thread_id IN (${placeholders})${window.sql} ` +
-        "ORDER BY (m.kind = 'digest'), bm25(messages_fts), m.at DESC LIMIT ?",
-    )
-    .all(match, ...threadIds, ...window.params, limit) as Array<{
-    thread_id: string;
-    id: string;
-    at: number;
-    role: string;
-    kind: string;
-    from_name: string | null;
-    peer_name: string | null;
-    head: string;
-    snippet: string;
-  }>;
-  return rows.map((row) => {
+  if (!threadIds.length) return [];
+  // SQLite unicode61 treats an unspaced run of CJK text as one token, even when it contains several words.
+  const explicitQuery = mode === "all" ? conversationQuery(query) : query;
+  const literalTerms = mode === "all" ? new Set(allRecallTerms(explicitQuery).filter((term) => CJK_TEXT.test(term))) : undefined;
+  const match = ftsQuery(explicitQuery, mode, literalTerms);
+  if (!match && !literalTerms?.size) return [];
+  return recallMessagesInDatabase(db(), { match, literalTerms, threadIds, range, limit }).map((row) => {
     const peer = peerAuthor(row.peer_name, row.head);
     return {
       threadId: row.thread_id,
@@ -880,7 +873,7 @@ export function recentMessages(threadIds: readonly string[], range: RecallRange,
     peer_name: string | null;
     head: string;
   }>;
-  return rows.map((row) => {
+  const messages = rows.map((row) => {
     const peer = peerAuthor(row.peer_name, row.head);
     const folded = row.head.replace(/\s+/g, " ").trim();
     return {
@@ -893,6 +886,8 @@ export function recentMessages(threadIds: readonly string[], range: RecallRange,
       ...(peer ? { peer } : {}),
     };
   });
+  const choices = recentQuestionChoicesInDatabase(db(), threadIds, range, limit);
+  return [...messages, ...choices].sort((a, b) => b.at - a.at).slice(0, limit);
 }
 
 export interface ThreadLatest {

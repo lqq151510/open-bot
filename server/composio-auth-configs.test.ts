@@ -187,6 +187,20 @@ const fromDashboard = (id: string, slug: string, created: string, extra: Record<
 const patches = (since: number) => calls.slice(since).filter((call) => call.method === "PATCH");
 
 describe("a person's own Composio project", () => {
+  it("explains a custom Google config that cannot request the product and accepts the owner's correction immediately", async () => {
+    const credentials = { scopes: "https://www.googleapis.com/auth/drive,https://www.googleapis.com/auth/userinfo.email", client_secret: "fixture-secret" };
+    const item = enabled("ac_docs_custom", "googledocs", "2026-12-01", { credentials });
+    projectConfigs.ak_scoped = [item];
+    const cfg: AppConfig = { composio: { apiKey: "ak_scoped", userId: "openbot_person", sessionId: existingSession({ googledocs: item.id }) } };
+    const before = calls.length;
+    await expect(authorizeService(cfg, "googledocs")).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/ac_docs_custom.*documents.*userinfo.email/) });
+    expect(linkPosts(before)).toEqual([]);
+    credentials.scopes += ",https://www.googleapis.com/auth/documents.readonly";
+    await expect(authorizeService(cfg, "googledocs")).resolves.toMatchObject({ url: expect.stringContaining("ac_docs_custom") });
+    expect(linkPosts(before)).toHaveLength(1);
+    expect(calls.slice(before).some(call => call.method === "PATCH" && call.path.includes("/auth_configs/"))).toBe(false);
+  });
+
   it("connects Xero and Buffer through the project's enabled custom auth configs, replacing a Session Composio won't change", async () => {
     sessionPatch = false;
     projectConfigs.ak_byo = [

@@ -208,6 +208,18 @@ describe("order and the grey line", () => {
     setLocale("en");
   });
 
+  it("shows only the saved pause reason for a disabled check and leaves a manual pause unexplained", () => {
+    const paused: Partial<Routine> = { enabled: false, checks: ["mail"], checkTrouble: "Provider error: private inbox name" };
+    expect(automationStatus(automation([], paused), NOW)).toEqual({ state: "paused" });
+    expect(automationStatus(automation([], { ...paused, checkTroubleCode: "routines.server.checksFailed" }), NOW)).toEqual({ state: "paused" });
+    expect(automationStatus(automation([], { ...paused, checkTroubleCode: "routines.server.checkSetupIncomplete" }), NOW)).toEqual({
+      state: "paused", reason: "Paused because the connected apps for this routine are not set up. Connect them and allow the bot to read them, then resume the routine.",
+    });
+    expect(automationStatus(automation([], { ...paused, checkTroubleCode: "routines.server.checkUnreadDay" }), NOW)).toEqual({
+      state: "paused", reason: "Paused because this routine could not read any of its connected apps for 24 hours. Check the connections, then resume the routine.",
+    });
+  });
+
   it("writes recent runs as a time, a mark and one line", () => {
     expect(runLine(run("completed", at(0, 9, 2), { output: "3 emails overnight.\nMore detail." }), NOW)).toEqual({ when: "Today 9:02 AM", mark: "✓", text: "3 emails overnight." });
     expect(runLine(run("failed", at(-1, 9), { error: "token expired, sign in again" }), NOW)).toMatchObject({ mark: "✗", text: "It's signed out. Sign in again so it can run." });

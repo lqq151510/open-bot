@@ -1,5 +1,8 @@
 export type ConnectedAppsMode = "managed" | "self-hosted" | "unavailable";
 
+/** A connected Google account explicitly omitted this product's permission on the consent screen. */
+export const MISSING_PRODUCT_PERMISSION = "MISSING_PRODUCT_PERMISSION";
+
 const MANAGED_CUSTOM_AUTH_TOOLKITS = new Set(["twitter", "x"]);
 
 /**

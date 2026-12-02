@@ -49,9 +49,10 @@ it("sets up an app-event automation from chat, runs on a Composio event, and sho
     const before = turns().length;
     writeFileSync(planPath, JSON.stringify({ [bot.id]: { steps, reply } }));
     await cli("send", "--bot", bot.id, "--task", threadId, "--text", text);
-    await expect.poll(() => turns().length, { timeout: 20_000 }).toBe(before + 1);
+    const submitted = () => turns().slice(before).find((entry: any) => entry.threadId === threadId && JSON.stringify(entry.prompt).includes(text) && entry.evidence.some((item: any) => item.step));
+    await expect.poll(() => Boolean(submitted()), { timeout: 20_000 }).toBe(true);
     await cli("wait", "--bot", bot.id, "--task", threadId, "--timeout", "20");
-    const latest = turns().at(-1);
+    const latest = submitted();
     evidence.push({ turn: latest });
     return latest.evidence as Array<{ step?: { tool: string }; response: any }>;
   };
@@ -60,6 +61,24 @@ it("sets up an app-event automation from chat, runs on a Composio event, and sho
   const snapshot = async () => api("GET", "/api/app-triggers");
   const trigger = async (id: string) => (await snapshot()).triggers.find((candidate: any) => candidate.id === id);
   const binding = (triggerId: string) => broker.bindings.get(triggerId);
+
+  const privatePage = await turn("Watch the fixture loopback page.", [
+    { tool: "trigger", arguments: { action: "create", when: "page_watch", name: "Private page", instructions: "Summarize changes.", page_urls: ["http://127.0.0.1:9/"] } },
+  ]);
+  expect(toolText(privatePage, "trigger")).toContain("could not be read");
+  expect((await api("GET", "/api/routines")).routines.some((routine: any) => routine.name === "Private page")).toBe(false);
+
+  broker.setGmailReadable(false);
+  const refused = await turn("Watch Gmail for Acme mail.", [
+    { tool: "create_trigger", arguments: { when: "app_event", name: "Blocked Gmail", app: "gmail", event: "GMAIL_NEW_GMAIL_MESSAGE", instructions: "Summarize matching mail." } },
+  ]);
+  expect(toolText(refused, "create_trigger")).toContain("connect Gmail with permission to read mail");
+  expect(toolText(refused, "create_trigger")).toContain("only if a mail-reading tool can already read the same account");
+  expect(toolText(refused, "create_trigger")).not.toContain("applied at once");
+  expect((await snapshot()).triggers).toEqual([]);
+  expect(broker.bindings.size).toBe(0);
+  expect((await messages()).some((message) => message.card?.appTriggerRequest)).toBe(false);
+  broker.setGmailReadable(true);
 
   // 1. "When I get an email from Acme, draft a reply": the bot looks up Gmail's events and sets it up in the same turn.
   const created = await turn("When I get an email from Acme, draft a reply.", [
@@ -73,7 +92,9 @@ it("sets up an app-event automation from chat, runs on a Composio event, and sho
   expect(toolText(created, "create_trigger")).toContain("applied at once");
   const card = (await messages()).findLast((message) => message.card?.appTriggerRequest)!.card;
   expect(card).toMatchObject({ autoApplied: true, answered: "allow", tool: "create_trigger" });
-  expect(card.subtitle).toContain("When an email arrives in Gmail (sales) from acme.com (it checks every 15 minutes), Scout follows");
+  expect(card.subtitle).toContain("When an email arrives in Gmail (sales) from acme.com, Scout follows");
+  expect(card.subtitle).not.toContain("15 minutes");
+  expect(toolText(created, "create_trigger")).not.toContain("15 minutes");
   expect((await messages()).filter((message) => message.card && !message.card.answered && !message.card.dismissed)).toEqual([]);
   const id = card.appTriggerRequest.resultId as string;
   const made = await trigger(id);
@@ -95,7 +116,12 @@ it("sets up an app-event automation from chat, runs on a Composio event, and sho
   expect((await messages()).some((message) => message.kind === "routine.run")).toBe(false);
 
   // 3. Pause and resume from chat reach the service; nothing waits on a card.
-  const paused = await turn("Pause the Acme replies.", [{ tool: "manage_trigger", arguments: { trigger_id: id, action: "pause" } }]);
+  const paused = await turn("Pause Acme replies and list my routines.", [
+    { tool: "manage_trigger", arguments: { trigger_id: id, action: "pause" } },
+    { tool: "trigger_info", arguments: { action: "list" } },
+  ]);
+  expect(toolText(paused, "trigger_info")).toContain('"enabled": false');
+  expect(toolText(paused, "trigger_info")).toContain('"name": "Acme replies"');
   expect(toolText(paused, "manage_trigger")).toContain("applied at once");
   expect((await trigger(id)).enabled).toBe(false);
   expect(binding(remoteId)?.enabled).toBe(false);

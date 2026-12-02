@@ -26,8 +26,14 @@ export interface AppliedHolds<R, Run> extends HoldShift<R> {
   cancelled: Run[];
 }
 
-type HeldRoutine = { id: string; enabled: boolean; heldFor?: RoutineHoldCause; nextRunAt: number | null; schedule: { type: string } };
+type HeldRoutine = { id: string; enabled: boolean; heldFor?: RoutineHoldCause; unreadSince?: number; nextRunAt: number | null; schedule: { type: string } };
 type HeldRun = { routineId: string; status: string; attention?: string; finishedAt?: number; error?: string };
+
+export function cancelPausedRuns<T extends HeldRun>(runs: readonly T[], paused: ReadonlySet<string>, now: number, except?: T): T[] {
+  const cancelled = runs.filter(run => run !== except && run.status === "queued" && paused.has(run.routineId));
+  for (const run of cancelled) Object.assign(run, { status: "cancelled", attention: undefined, finishedAt: now, error: "The routine was paused before this run started" });
+  return cancelled;
+}
 
 /** Turns the routines a change of cause holds off (their queued runs cancelled) and the ones it frees back on from `now`.
  * `next` is the routine's first occurrence from `now`; a one-time run whose time passed while it waited stays over. */
@@ -37,12 +43,13 @@ export function applyHolds<R extends HeldRoutine, Run extends HeldRun>(routines:
   for (const routine of shift.paused) Object.assign(routine, { enabled: false, nextRunAt: null });
   for (const routine of shift.resumed) {
     const at = next(routine.schedule, now);
-    if (at !== null && (routine.schedule.type !== "once" || at > now)) Object.assign(routine, { enabled: true, nextRunAt: at });
+    if (at !== null && (routine.schedule.type !== "once" || at > now)) {
+      delete routine.unreadSince;
+      Object.assign(routine, { enabled: true, nextRunAt: at });
+    }
   }
   const paused = new Set(shift.paused.map((routine) => routine.id));
-  const cancelled = runs.filter((run) => run.status === "queued" && paused.has(run.routineId));
-  for (const run of cancelled) Object.assign(run, { status: "cancelled", attention: undefined, finishedAt: now, error: "The routine was paused before this run started" });
-  return { ...shift, cancelled };
+  return { ...shift, cancelled: cancelPausedRuns(runs, paused, now) };
 }
 
 /** Stamps the routines a change from `before` to `after` holds or frees. A routine held for a cause that ended takes the

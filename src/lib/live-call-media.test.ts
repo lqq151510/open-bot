@@ -104,6 +104,15 @@ describe("live call media", () => {
     expect(JSON.parse(String(request.mock.calls[0][1].body)).client).toBe("web");
   });
 
+  it("resets the one-call choice after a canceled key prompt", async () => {
+    request.mockRejectedValueOnce(new ApiError("Key required", 409, { needsKey: true }));
+    await startLiveCall({ botId: "b1", threadId: "t1", keepTranscript: true });
+    expect(JSON.parse(String(request.mock.calls[0][1].body))).toHaveProperty("keepTranscript", true);
+    dismissStartPrompt("b1");
+    await startLiveCall({ botId: "b1", threadId: "t1" });
+    expect(JSON.parse(String(request.mock.calls[1][1].body))).not.toHaveProperty("keepTranscript");
+  });
+
   it("asks for a key and releases the microphone", async () => {
     request.mockRejectedValueOnce(new ApiError("Live calls use your own OpenAI key. Add it in Settings → API keys.", 409, { needsKey: true }));
     await startLiveCall({ botId: "b1", threadId: "t1" });

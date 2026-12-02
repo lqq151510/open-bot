@@ -67,7 +67,7 @@ import { endTurn, trackRunningTool, type AcpAskFinish, type AcpSession, type Acp
 import { recoveryPromptFor } from "../../resume-recovery.ts";
 import { noticeFailure } from "../../chat-notices.ts";
 import { armIdleClose, engineIdleMs, sessionIdlePolicy, stopIdleClose } from "../session-idle.ts";
-import { classifyError } from "../retry.ts";
+import { classifyError, isContextOverflow } from "../retry.ts";
 import { engineFailure, engineFailureKind } from "../engine-errors.ts";
 import { acpRuntimeFailure, acpStopFailure } from "./failure-words.ts";
 import { narrowsNativeTools, parseToolScope } from "../../../shared/tool-scope.ts";
@@ -1440,30 +1440,37 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
             if (reason === "end_turn") settle(threadId, session, true, null);
             else if (reason === "cancelled" || state.stopped) settle(threadId, session, true, "cancelled");
             else {
+              const failure = acpStopFailure(result, support.displayName);
+              const overflow = [reason, result?.error, result?.message, failure.message].some((value) => typeof value === "string" && isContextOverflow(value));
               emit({
                 ...base(threadId, turnId),
                 type: "runtime.error",
-                ...acpStopFailure(result, support.displayName),
+                ...(overflow ? noticeFailure("chat.notice.contextOverflow") : failure),
               });
-              settle(threadId, session, false, reason ?? "failed");
+              settle(threadId, session, false, overflow ? "context_overflow" : reason ?? "failed");
             }
           } catch (e) {
             if (pendingSplitReceipt && state.promptSent && state.usageCompacted) {
               deletePromptSplitReceipt(DRIVER_KIND, pendingSplitReceipt.key);
             }
             if (!state.settled && !state.cancelling) {
+              const message = e instanceof Error ? e.message : String(e);
+              const failure = classifyError({ text: message });
+              if (failure.reason === "context_overflow" && !state.stopped) {
+                emit({ ...base(threadId, turnId), type: "runtime.error", ...noticeFailure("chat.notice.contextOverflow") });
+                settle(threadId, session, false, failure.reason);
+                return;
+              }
               const untouched = retryOf === undefined && !state.producedItem && !state.text && !current.runningTools.size && !asks.size && !state.stopped && !session.closing;
               if (untouched && retryUnderToolLimit(e, { key: toolLimitKey, model: resolvedModel, engine: DRIVER_KIND, retry: () => {
                 state.settled = true; session.current = null; active.delete(threadId); current.stopQuietWatch?.();
                 return sendTurn({ ...turn, startupRecovery: undefined, sessionReset: undefined, resumeCursor: session.sessionId ?? turn.resumeCursor }, turnId);
               }, failed: (error) => { emit({ ...base(threadId, turnId), type: "runtime.error", message: error instanceof Error ? error.message : String(error) });
                 emit({ ...base(threadId, turnId), type: "turn.completed", ok: false, stopReason: "rpc_error", cost: null }); } })) return;
-              const message = e instanceof Error ? e.message : String(e);
               const code = support.classifyError?.(e) ?? (engineFailureKind(message) === "credits" ? "insufficient_funds" : undefined);
               const needsAuth = code === "invalid_credentials" || code === "inactive_subscription"
                 || code === "insufficient_funds" || message === support.loginNote;
               const accountError = isAccountError(code);
-              const failure = classifyError({ text: message });
               const transientStartup = failure.transient || (failure.reason === "unknown" && code === "upstream_outage");
               const denied = /\b(?:(?:permission|access) denied|(?:approval|permission) (?:required|denied|rejected)|requires? (?:approval|permission)|policy (?:restriction|violation)|(?:blocked|denied|restricted) by (?:the )?policy)\b/i.test(message);
               const retryableStartup = approvalUnconfirmed || (transientStartup && (!code || code === "upstream_outage")

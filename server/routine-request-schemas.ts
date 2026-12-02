@@ -43,6 +43,7 @@ export const routineToolScheduleSchema = z.discriminatedUnion("type", [
 export const routineToolDefinitionSchema = z.object({
   name: z.string().max(80),
   instructions: z.string().max(20_000),
+  checks: z.array(z.enum(["mail", "calendar"])).min(1).max(2).refine(items => new Set(items).size === items.length).optional(),
   schedule: routineToolScheduleSchema,
   runOn: z.enum(["maus", "cloud"]).optional(),
   durationMinutes: z.number().optional(),
@@ -55,7 +56,7 @@ export const routineToolDefinitionSchema = z.object({
 export const routineToolChangesSchema = routineToolDefinitionSchema
   .omit({ timeoutMinutes: true })
   .partial()
-  .extend({ timeoutMinutes: z.number().nullable().optional() })
+  .extend({ timeoutMinutes: z.number().nullable().optional(), checks: z.union([routineToolDefinitionSchema.shape.checks.unwrap(), z.tuple([])]).optional() })
   .strict()
   .refine(
   (changes) => Object.values(changes).some((value) => value !== undefined),
@@ -172,6 +173,7 @@ export const storedScheduleChangesSchema = z.discriminatedUnion("type", [
 export const storedDefinitionSchema = z.object({
   name: z.string().trim().min(1).max(80),
   instructions: z.string().trim().min(1).max(20_000),
+  checks: routineToolDefinitionSchema.shape.checks,
   schedule: storedScheduleSchema,
   runOn: z.enum(["maus", "cloud"]),
   durationMinutes: z.number().int().min(5).max(240),
@@ -185,6 +187,7 @@ export const storedChangesSchema = storedDefinitionSchema
   .partial()
   .extend({
     schedule: storedScheduleChangesSchema.optional(),
+    checks: z.union([routineToolDefinitionSchema.shape.checks.unwrap(), z.tuple([])]).optional(),
     timeoutMinutes: z.number().int().min(5).max(240).nullable().optional(),
   })
   .strict()
@@ -206,6 +209,9 @@ export const storedOperationSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("delete"), ...storedManageBase }).strict(),
 ]);
 export const storedSnapshotSchema = storedDefinitionSchema.extend({
+  checks: z.array(z.enum(["mail", "calendar", "runs"])).max(3).optional(),
+  access: z.literal("read-and-draft").optional(),
+  deliver: z.literal("brief").optional(),
   enabled: z.boolean(),
   target: z.literal("room-goal").optional(),
   groupId: z.string().min(1).max(128).optional(),

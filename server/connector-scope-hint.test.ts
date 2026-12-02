@@ -33,6 +33,18 @@ describe("connector scope hint (MOCA-273)", () => {
     expect(hint).toContain("the permission this action needs");
   });
 
+  it.each([
+    ["GOOGLEDOCS_GET_DOCUMENT", "Google Docs"],
+    ["GOOGLESHEETS_GET_SPREADSHEET", "Google Sheets"],
+    ["GOOGLESLIDES_GET_PRESENTATION", "Google Slides"],
+  ])("offers to reconnect %s with its product permission", (tool, app) => {
+    const out = JSON.parse(decode(withScopeHint(encode(refused), "application/json", [tool])));
+    expect(out.result.isError).toBe(true);
+    expect(out.result.content[1].text).toContain(`reconnect ${app} in Connected apps`);
+    expect(out.result.content[1].text).toContain("Google Account email");
+    expect(out.result.content[1].text).not.toContain("never asks");
+  });
+
   it("annotates a streamed (SSE) response", () => {
     const body = `event: message\ndata: ${JSON.stringify(refused)}\n\n`;
     const out = decode(withScopeHint(encode(body), "text/event-stream", ["GMAIL_CREATE_FILTER"]));
@@ -104,5 +116,21 @@ describe("connector scope hint only for failed calls (#2467)", () => {
     const failed = toolResult(6, { successful: false, data: { message: "Request had insufficient authentication scopes." }, error: "Forbidden" });
     const out = JSON.parse(decode(withScopeHint(encode(failed), "application/json", ["GMAIL_CREATE_FILTER"])));
     expect(out.result.content[1].text).toContain("gmail.settings.basic");
+  });
+
+  it("keeps a batch's Gmail settings remedy separate from a refused Google Docs permission", () => {
+    const batch = toolResult(7, {
+      successful: false,
+      data: { results: [
+        { tool_slug: "GOOGLESLIDES_GET_PRESENTATION", response: { successful: true, data: { id: "ride" } } },
+        ...["GMAIL_CREATE_FILTER", "GOOGLEDOCS_GET_DOCUMENT"].map((tool_slug) => ({
+          tool_slug, response: { successful: false, error: "403 Forbidden: ACCESS_TOKEN_SCOPE_INSUFFICIENT" },
+        })),
+      ] },
+    });
+    const out = JSON.parse(decode(withScopeHint(encode(batch), "application/json", [])));
+    expect(out.result.content[1].text).toContain("reconnect Google Docs");
+    expect(out.result.content[1].text).toContain("gmail.settings.basic");
+    expect(out.result.content[1].text).not.toContain("Google Slides");
   });
 });

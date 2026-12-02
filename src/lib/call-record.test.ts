@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { Message } from "@/state/store";
-import { callConversation, callRecordIsPartial, callRecordLines } from "./call-record";
+import { callConversation, callRecordIsPartial, callRecordLines, writtenCallRequest } from "./call-record";
 
 let at = 0;
 const msg = (id: string, fields: Partial<Message>): Message => ({ id, role: "bot", kind: "text", at: ++at, ...fields }) as Message;
@@ -282,4 +282,15 @@ describe("callRecordIsPartial", () => {
   it("is false for a transcript with nothing in it", () => {
     expect(callRecordIsPartial([], call, true)).toBe(false);
   });
+});
+
+it("confirms the requested chat copy for its own answer and keeps later conversations separate", () => {
+  const written = spoken("u1", "把草稿发到聊天里", "c1");
+  const ordinary = spoken("u2", "What time is it?", "c1");
+  const reply = msg("b1", { text: "Draft", requestMessageId: "u1" });
+  const otherReply = msg("b2", { text: "Midday", requestMessageId: "u2" });
+  expect(writtenCallRequest([written, ordinary, reply], reply)).toBe("u1");
+  expect(writtenCallRequest([written, ordinary, otherReply], otherReply)).toBeUndefined();
+  const legacy = msg("legacy", { text: "Draft" });
+  expect(writtenCallRequest([written, legacy, ordinary], legacy)).toBe("u1");
 });

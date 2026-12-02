@@ -3,13 +3,14 @@
 import type { Routine, RoutineRun } from "./routines.ts";
 import { activeMs } from "./routine-waits.ts";
 
-type Due = Pick<Routine, "enabled" | "nextRunAt" | "checks" | "wakeAt" | "checkedAt">;
+type Due = Pick<Routine, "enabled" | "nextRunAt" | "checks" | "pageWatch" | "wakeAt" | "checkedAt">;
+export const hasChecks = (routine: Pick<Due, "checks" | "pageWatch">): boolean => Boolean(routine.checks || routine.pageWatch);
 type Run = Pick<RoutineRun, "status" | "retryAt">;
 const startsLater = (run: Run, now: number) => run.status === "queued" && (run.retryAt ?? 0) > now;
 /** Every time a run is due: enabled routines' next runs and queued runs' retries. A routine with checks counts only the
  * next time they have something to do on time (`checksDue`). */
 const dueTimes = (routines: readonly Due[], runs: readonly Run[], now: number, checksDue: (routine: Due) => number | undefined) =>
-  [...routines.filter((routine) => routine.enabled).map((routine) => routine.checks ? checksDue(routine) : routine.nextRunAt),
+  [...routines.filter((routine) => routine.enabled).map((routine) => hasChecks(routine) ? checksDue(routine) : routine.nextRunAt),
     ...runs.filter((run) => startsLater(run, now)).map((run) => run.retryAt)].filter((at): at is number => typeof at === "number");
 
 /** The longest a sleeping Cloud home leaves its routines' checks unread. */
@@ -19,7 +20,7 @@ const meetingsDue = (routine: Due) => routine.wakeAt;
 /** A Cloud home also wakes an hour after the last check, never before the routine's next check. A check that ran without
  * a checked time (trouble, or a run it queued) counts from now, so it can never hold the home awake. */
 const cloudChecksDue = (now: number) => (routine: Due) => {
-  if (routine.nextRunAt == null || !routine.checks?.length) return routine.wakeAt;
+  if (routine.nextRunAt == null || !hasChecks(routine)) return routine.wakeAt;
   const hourly = (routine.checkedAt ?? now) + CHECK_WAKE_MS;
   const retried = hourly <= now && routine.nextRunAt > now;
   return Math.min(routine.wakeAt ?? Infinity, Math.max(retried ? now + CHECK_WAKE_MS : hourly, routine.nextRunAt));
@@ -49,8 +50,8 @@ export function schedulerDueOf<R extends Due>(routines: readonly R[], runs: read
   let at = Infinity;
   for (const routine of routines) {
     if (!routine.enabled || skip(routine)) continue;
-    const next = Math.min(routine.nextRunAt ?? Infinity, routine.checks ? routine.wakeAt ?? Infinity : Infinity);
-    if (next !== Infinity) at = Math.min(at, routine.checks ? Math.max(next, checksFrom) : next);
+    const next = Math.min(routine.nextRunAt ?? Infinity, hasChecks(routine) ? routine.wakeAt ?? Infinity : Infinity);
+    if (next !== Infinity) at = Math.min(at, hasChecks(routine) ? Math.max(next, checksFrom) : next);
   }
   for (const run of runs) {
     if (run.status === "queued") at = Math.min(at, run.retryAt ?? now);

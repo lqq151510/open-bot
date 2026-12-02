@@ -110,6 +110,10 @@ export function createVisibilityHost(deps: VisibilityHostDeps) {
   function roomFeedsBot(group: GroupRecord, bot: Pick<BotRecord, "visibility">): boolean {
     return roomFeeds([...roomMemberAudiences(group), group.audienceFloor], bot.visibility);
   }
+  function logRoomsOf(botId: string): Map<string, string> {
+    const bot = store.bot(botId);
+    return new Map(deps.store().groups.filter(room => bot && !room.dm && room.memberIds.includes(botId) && roomFeedsBot(room, bot)).map(room => [room.id, room.name]));
+  }
   /** A room's floor stays at the narrowest audience it ever had, set before a restricted bot can leave; only an admin's
    * explicit reset widens it. */
   function settleRoomFloor(group: GroupRecord): void {
@@ -119,5 +123,5 @@ export function createVisibilityHost(deps: VisibilityHostDeps) {
     deps.store().patchGroup(group.id, { audienceFloor: next === "everyone" ? undefined : next });
   }
 
-  return { viewerFor, threadOwner, visibleTo, forgetVisibility, threadShown, subjectVisible, hiddenRoutineTarget, roomFeedsBot, roomMemberAudiences, settleRoomFloor };
+  return { viewerFor, threadOwner, visibleTo, forgetVisibility, threadShown, subjectVisible, hiddenRoutineTarget, roomFeedsBot, roomMemberAudiences, settleRoomFloor, logRoomsOf };
 }

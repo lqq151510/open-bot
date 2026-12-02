@@ -2,8 +2,9 @@ import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { CalendarDays, CloudSun, X } from "lucide-react";
 import { t } from "@/lib/i18n";
-import { calendarBriefing, localBriefingText } from "@/lib/local-briefing";
-import type { BriefingDays, LocalCalendarBridge, LocalCalendarOption, LocalCalendarPreview, LocalCalendarResult } from "../../shared/local-briefing";
+import { calendarBriefing, localBriefingText, rainForecastExample, rainForecastText } from "@/lib/local-briefing";
+import { LocalRainForecast } from "./LocalRainForecast";
+import type { BriefingDays, LocalCalendarBridge, LocalCalendarOption, LocalCalendarPreview, LocalCalendarResult, LocalWeatherResult } from "../../shared/local-briefing";
 
 const quietButton = "rounded-full border border-hairline px-3 py-1.5 text-[13px] font-medium hover:bg-raised disabled:opacity-45";
 const primaryButton = "rounded-full bg-ink px-4 py-1.5 text-[13px] font-medium text-app hover:opacity-90 disabled:opacity-45";
@@ -27,7 +28,7 @@ export function LocalBriefingDialog({ bridge, model, returnFocus, onClose, onAdd
   const [days, setDays] = useState<BriefingDays>(1);
   const [calendar, setCalendar] = useState<LocalCalendarPreview | null>(null);
   const [loading, setLoading] = useState(false);
-  const [weather, setWeather] = useState<string | null>(null);
+  const [weather, setWeather] = useState<Extract<LocalWeatherResult, { status: "ready" }> | null>(null);
   const [weatherStatus, setWeatherStatus] = useState<"idle" | "loading" | "failed">("idle");
   const [weatherSetup, setWeatherSetup] = useState(false);
   const [settingsFailed, setSettingsFailed] = useState(false);
@@ -85,7 +86,7 @@ export function LocalBriefingDialog({ bridge, model, returnFocus, onClose, onAdd
     try {
       const result = await bridge.weather();
       if (result.status === "ready") {
-        setWeather(result.text);
+        setWeather(result);
         setWeatherStatus("idle");
         setWeatherSetup(false);
         return;
@@ -96,9 +97,10 @@ export function LocalBriefingDialog({ bridge, model, returnFocus, onClose, onAdd
   };
 
   const briefing = calendar ? calendarBriefing(calendar) : null;
+  const weatherText = weather?.forecast ? rainForecastText(weather.forecast) : weather?.text ?? null;
   const addToDraft = async () => {
-    if (!onAdd || (!briefing && !weather)) return;
-    if (!calendar) { onAdd(localBriefingText(null, weather)); return; }
+    if (!onAdd || (!briefing && !weatherText)) return;
+    if (!calendar) { onAdd(localBriefingText(null, weatherText)); return; }
     setLoading(true);
     try {
       const result = await bridge.status();
@@ -108,7 +110,7 @@ export function LocalBriefingDialog({ bridge, model, returnFocus, onClose, onAdd
         setStatus(result.status);
         return;
       }
-      onAdd(localBriefingText(briefing, weather));
+      onAdd(localBriefingText(briefing, weatherText));
     } catch {
       setCalendar(null);
       setStatus("unavailable");
@@ -187,11 +189,13 @@ export function LocalBriefingDialog({ bridge, model, returnFocus, onClose, onAdd
             <h3 className={heading}><CloudSun size={16} />{t("localBrief.weather")}</h3>
             <button type="button" disabled={weatherStatus === "loading"} onClick={() => void fetchWeather()} className={quietButton}>{t("localBrief.getWeather")}</button>
           </div>
-          {weather && <p dir="auto" className="whitespace-pre-wrap break-words rounded-xl bg-inset p-3 text-[13px]">{weather}</p>}
+          {weather?.forecast ? <LocalRainForecast forecast={weather.forecast} /> : weather && <p dir="auto" className="whitespace-pre-wrap break-words rounded-xl bg-inset p-3 text-[13px]">{weather.text}</p>}
           {weatherStatus === "loading" && <p role="status" className={secondary}>{t("localBrief.loadingWeather")}</p>}
           {weatherStatus === "failed" && <p role="status" className={secondary}>{t("localBrief.weatherUnavailable")}</p>}
           <button type="button" aria-expanded={weatherSetup} onClick={() => setWeatherSetup(open => !open)} className="text-[13px] font-medium text-accent-text hover:underline">{t("localBrief.weatherSetup")}</button>
           {weatherSetup && <div className="space-y-2"><p className={secondary}>{t("localBrief.weatherInstructions")}</p>
+            <p className={secondary}>{t("localBrief.rainInstructions")}</p>
+            <pre dir="ltr" className="max-w-full overflow-x-auto rounded-lg bg-inset p-2 text-[11px]"><code>{rainForecastExample}</code></pre>
             <button type="button" className={quietButton} onClick={() => void bridge.openShortcuts().catch(() => setWeatherStatus("failed"))}>{t("localBrief.openShortcuts")}</button>
           </div>}
         </section>

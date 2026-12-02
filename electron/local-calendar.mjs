@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { weatherOutput } from "./rain-forecast.mjs";
 
 const run = promisify(execFile);
 const unavailable = () => ({ status: "unavailable" });
@@ -13,8 +14,7 @@ export async function runWeatherShortcut(launch = run) {
     const { stdout } = await launch("/usr/bin/shortcuts", ["run", WEATHER_SHORTCUT, "--output-type", "public.plain-text"], {
       encoding: "utf8", timeout: 30_000, maxBuffer: 16_384,
     });
-    const text = stdout.trim();
-    return text && text.length <= 2_000 ? { status: "ready", text } : unavailable();
+    return weatherOutput(stdout);
   } catch {
     return unavailable();
   }

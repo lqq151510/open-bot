@@ -140,7 +140,8 @@ export function ConnectorCard({ botId, color, threadId, message }: { botId: stri
 
   const connected = connector.status === "connected";
   const authorizing = connector.status === "authorizing";
-  const error = localError ?? connector.error;
+  const error = localError ?? (connector.errorCode === "missing_product_permission"
+    ? t("connectors.missingProductPermission", { service: connector.label }) : connector.error);
   const stopped = connector.stopped === true;
   const errorText = typeof error === "string" ? error : "";
   const labelNeeded = !authorizing && (requiresAccountAlias(errorText) || accountAliasTaken(errorText));

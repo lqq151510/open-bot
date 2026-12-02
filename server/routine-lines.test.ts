@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 
 import englishCatalog from "../src/locales/en.json" with { type: "json" };
-import { codedLine, fittedLine, ROUTINE_LINE, routineLine } from "./routine-lines.ts";
+import { applyCheckResult, clearCheckPause, codedLine, fittedLine, ROUTINE_LINE, routineLine } from "./routine-lines.ts";
+import type { Routine } from "./routines.ts";
 
 it("the catalog's routine lines are exactly the ones the server stores", () => {
   const catalog = Object.fromEntries(Object.entries(englishCatalog).filter(([key]) => key.startsWith("routines.server.")));
@@ -10,6 +11,29 @@ it("the catalog's routine lines are exactly the ones the server stores", () => {
 
 it("words a part a line names in its English", () => {
   expect(routineLine("routines.server.retryAfter", { why: "routines.server.part.stalled", failure: "x" })).toBe("Starting again shortly after the AI stalled: x");
+});
+
+it("pauses after a continuous day of failed reads, retains that reason on Test, and starts fresh on resume", () => {
+  const day = 24 * 60 * 60_000;
+  const routine: Routine = { id: "r", name: "Mail", prompt: "Check mail", botId: "b", target: "bot", enabled: true, runOn: "maus",
+    schedule: { type: "interval", everyMinutes: 15, anchorAt: 0 }, durationMinutes: 15, createdAt: 0, updatedAt: 0, nextRunAt: 0, checks: ["mail"] };
+  const failed = { appRead: "unavailable", trouble: "Temporary error" } as const;
+  expect(applyCheckResult(routine, failed, 10)).toBe(false);
+  expect(applyCheckResult(routine, failed, day + 9)).toBe(false);
+  expect(applyCheckResult(routine, {}, day + 10)).toBe(false);
+  expect(routine.unreadSince).toBeUndefined();
+  expect(applyCheckResult(routine, failed, day + 20)).toBe(false);
+  expect(applyCheckResult(routine, failed, 2 * day + 20)).toBe(true);
+  expect(routine).toMatchObject({ checkTroubleCode: "routines.server.checkUnreadDay", checkPausedAt: 2 * day + 20, enabled: false, nextRunAt: null });
+  expect(applyCheckResult(routine, {}, 3 * day)).toBe(false);
+  expect(routine.checkTroubleCode).toBe("routines.server.checkUnreadDay");
+  clearCheckPause(routine);
+  routine.enabled = true;
+  expect(applyCheckResult(routine, failed, 4 * day)).toBe(false);
+  expect(routine.checkPausedAt).toBeUndefined();
+  expect(routine.unreadSince).toBe(4 * day);
+  expect(applyCheckResult(routine, { appRead: "setup-incomplete" }, 4 * day + 1)).toBe(true);
+  expect(routine.checkTroubleCode).toBe("routines.server.checkSetupIncomplete");
 });
 
 const SECRET = `ghp_${"Z9y8".repeat(6)}`;
@@ -23,7 +47,7 @@ it("scrubs a quoted failure in the line and in its params alike", () => {
 describe("a long line", () => {
   const retry = (failure: string) => `Starting again shortly after a temporary error: ${failure}`.slice(0, 500);
   const busy = (failure: string) => `Did not start: still busy after 60 minutes (${failure})`.slice(0, 500);
-  const signedOut = (failure: string) => `This bot's AI is signed out. Sign in again in Settings → AI. The AI said: “${failure}”`.slice(0, 500);
+  const signedOut = (failure: string) => `This bot's AI is signed out. Sign in again in Settings → General. The AI said: “${failure}”`.slice(0, 500);
 
   it.each([470, 500, 1000])("stores the old first 500 characters of a line ending in its failure, with a code that rebuilds them (%i)", (length) => {
     const failure = "x".repeat(length);

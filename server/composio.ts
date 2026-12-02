@@ -2,7 +2,7 @@ import type { AppConfig } from "./config.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { SPAWNED_PROXIES } from "./proxy-paths.ts";
-import { managedConnectorUnavailableReason, managedCustomAuthReason } from "../shared/connector-availability.ts";
+import { managedConnectorUnavailableReason, managedCustomAuthReason, MISSING_PRODUCT_PERMISSION } from "../shared/connector-availability.ts";
 import {
   DEFAULT_BACKEND_ORIGIN,
   apiBase,
@@ -16,7 +16,13 @@ import {
 } from "./composio-project.ts";
 import { MULTI_ACCOUNT_CONFIG, authConfigRefusal, ensureProjectSession, projectApiKey, sessionForToolkit } from "./composio-session.ts";
 import { authConfigUseLine, noManagedAuthToolkit, withNoManagedAuthNote } from "./connector-auth-config-hint.ts";
+import {
+  accountGrantSchema, accountStatus, brokerServiceSchema, brokerServiceState, googleProductScope,
+  printableAliasSchema, productReconnectAlias, serviceStateFromAccounts, serviceStateWithToolkit, validAccountId, type ConnectedAccountSummary, type ConnectorServiceState,
+} from "./composio-account-state.ts";
+export type { ConnectedAccountSummary, ConnectorServiceState } from "./composio-account-state.ts";
 import { planAccountLink } from "../shared/connector-account-link.ts";
+import { serverLine } from "./server-lines.ts";
 import type { CuratedConnectorSlug } from "../shared/connector-curated.ts";
 import { CONNECTOR_TOOL_NAME_PATTERN, type ConnectorToolGrant } from "../shared/wire.ts";
 import {
@@ -37,19 +43,6 @@ function toolkitBase() {
   return (process.env.OMB_COMPOSIO_TOOLKITS_API ?? `${DEFAULT_BACKEND_ORIGIN}/api/v3`).replace(/\/$/, "");
 }
 
-export interface ConnectedAccountSummary {
-  id: string;
-  alias?: string;
-  status: string;
-}
-
-export interface ConnectorServiceState {
-  connected: boolean;
-  pending: boolean;
-  status: string;
-  accounts: ConnectedAccountSummary[];
-}
-
 interface AccountLinkRequest {
   toolkit: string;
   alias?: string;
@@ -60,6 +53,7 @@ const connectedAccountResponseSchema = z.object({
   alias: z.string().nullable().optional(),
   status: z.string().optional(),
   updated_at: z.string().optional(),
+  state: accountGrantSchema,
   toolkit: z.object({ slug: z.string().optional() }).optional(),
 });
 type ConnectedAccountResponse = z.infer<typeof connectedAccountResponseSchema>;
@@ -80,26 +74,12 @@ const toolkitPageSchema = z.object({
   next_cursor: z.string().nullable().optional(),
 });
 
-const connectorServiceSchema = z.object({
-  connected: z.boolean(),
-  pending: z.boolean().optional(),
-  status: z.string().optional(),
-  accounts: z.array(z.object({ id: z.string(), alias: z.string().optional(), status: z.string() })).optional(),
-});
-const connectorServicesResponseSchema = z.object({ services: z.record(z.string(), connectorServiceSchema).optional() });
+const connectorServicesResponseSchema = z.object({ services: z.record(z.string(), brokerServiceSchema).optional() });
 const removalResponseSchema = z.object({ removed: z.number() });
-const authUrlResponseSchema = z.object({ url: z.string().optional() });
-const linkResponseSchema = z.object({ redirect_url: z.string().optional() });
+const authUrlResponseSchema = z.object({ url: z.string().optional(), accountId: z.unknown().optional(), connected_account_id: z.unknown().optional() });
+const linkResponseSchema = z.object({ redirect_url: z.string().optional(), connected_account_id: z.unknown().optional() });
 
 const MAX_CONNECTED_ACCOUNT_PAGES = 100;
-const ACCOUNT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
-const printableAliasSchema = z.string().min(1).max(64).refine((value) => {
-  for (const character of value) {
-    const codePoint = character.codePointAt(0);
-    if (codePoint === undefined || codePoint < 32 || codePoint === 127) return false;
-  }
-  return true;
-});
 
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 
@@ -147,6 +127,10 @@ function canonicalServiceRecord<T>(services: Record<string, T>): Record<string, 
   return Object.fromEntries(
     Object.entries(services).map(([slug, state]) => [canonicalToolkitSlug(slug), state]),
   );
+}
+
+function managedServiceStates(services: Record<string, z.infer<typeof brokerServiceSchema>>) {
+  return Object.fromEntries(Object.entries(canonicalServiceRecord(services)).map(([slug, state]) => [slug, brokerServiceState(slug, state)]));
 }
 
 function requestedServiceRecord<T>(services: Record<string, T>, requested: string[]): Record<string, T> {
@@ -228,10 +212,6 @@ export function normalizeAccountAlias(value: string | null | undefined): string 
   return alias;
 }
 
-function validAccountId(value: string | undefined): value is string {
-  return Boolean(value && ACCOUNT_ID.test(value));
-}
-
 /** Composio's wording when a toolkit needs one of the project's own auth configs. */
 const NEEDS_AUTH_CONFIG = /does not manage auth|auth[_ ]?config/i;
 
@@ -281,7 +261,7 @@ export async function relayMcp(
   cfg: AppConfig,
   payload: JsonValue,
   transportSessionId?: string,
-  beforeSend?: () => void, signal?: AbortSignal, as?: BrokerAccess,
+  beforeSend?: () => void | Promise<void>, signal?: AbortSignal, as?: BrokerAccess,
 ): Promise<{ status: number; bytes: Uint8Array; contentType: string; transportSessionId?: string }> {
   const apiKey = as ? null : projectApiKey(cfg);
   let url: string;
@@ -313,7 +293,7 @@ export async function relayMcp(
     headers.set("mcp-session-id", forwardedTransportSessionId);
   }
   // Discovery may await I/O: check turn authority and permissions after it, right before dispatch.
-  beforeSend?.();
+  const checked = beforeSend?.(); if (checked) await checked;
   const response = await withToolsListFallback(identity, payload, () => fetch(url, {
     method: "POST",
     headers,
@@ -404,7 +384,7 @@ function summarizeAccounts(accounts: ConnectedAccountResponse[], slugs: string[]
     const alias = account.alias?.trim() ?? "";
     const summary: ConnectedAccountSummary & { updatedAt: string } = {
       id: account.id,
-      status: account.status || "UNKNOWN",
+      status: accountStatus(slug, account),
       updatedAt: account.updated_at ?? "",
     };
     if (printableAliasSchema.safeParse(alias).success) summary.alias = alias;
@@ -416,26 +396,6 @@ function summarizeAccounts(accounts: ConnectedAccountResponse[], slugs: string[]
   return bySlug;
 }
 
-function publicAccount({ id, alias, status }: ConnectedAccountSummary): ConnectedAccountSummary {
-  const account: ConnectedAccountSummary = { id, status };
-  if (alias) account.alias = alias;
-  return account;
-}
-
-function serviceStateFromAccounts(
-  accounts: ConnectedAccountSummary[],
-): ConnectorServiceState {
-  const active = accounts.find((account) => /^active$/i.test(account.status));
-  const pending = accounts.find((account) => /^(initiated|initializing|pending)$/i.test(account.status));
-  const selected = active ?? pending ?? accounts[0];
-  return {
-    connected: Boolean(active),
-    pending: Boolean(pending),
-    status: selected?.status ?? "not_connected",
-    accounts: accounts.map(publicAccount),
-  };
-}
-
 function allServiceStates(
   accountsBySlug: ReadonlyMap<string, ConnectedAccountSummary[]>,
   toolkits: ToolkitItem[],
@@ -445,22 +405,8 @@ function allServiceStates(
   );
   for (const toolkit of toolkits) {
     const slug = toolkit.slug ? canonicalToolkitSlug(toolkit.slug) : "";
-    const selected = toolkit.connected_account;
-    const selectedId = validAccountId(selected?.id) ? selected.id : undefined;
-    if (!slug || (!toolkit.is_no_auth && !selectedId)) continue;
-    const existingAccounts = accountsBySlug.get(slug) ?? [];
-    const accounts = [...existingAccounts];
-    if (selectedId && !accounts.some((account) => account.id === selectedId)) {
-      accounts.push({ id: selectedId, status: selected?.status ?? "ACTIVE" });
-    }
-    const accountState = serviceStateFromAccounts(accounts);
-    const status = toolkit.is_no_auth ? "ACTIVE" : selected?.status ?? accountState.status;
-    services.set(slug, {
-      connected: toolkit.is_no_auth === true || accountState.connected || /^active$/i.test(status),
-      pending: accountState.pending || /^(initiated|initializing|pending)$/i.test(status),
-      status,
-      accounts: accountState.accounts,
-    });
+    if (!slug || (!toolkit.is_no_auth && !validAccountId(toolkit.connected_account?.id))) continue;
+    services.set(slug, serviceStateWithToolkit(accountsBySlug.get(slug) ?? [], toolkit));
   }
   return Object.fromEntries(services);
 }
@@ -476,7 +422,7 @@ export async function connectedServicesInventory(cfg: AppConfig, as?: BrokerAcce
     const response = await brokerRequest("/v1/connectors/connected", undefined, as);
     if (!response.ok) await throwBrokerError(response, `Connected apps: HTTP ${response.status}`);
     const body = connectorServicesResponseSchema.parse(await response.json());
-    const services = canonicalServiceRecord(body.services ?? {});
+    const services = managedServiceStates(body.services ?? {});
     return {
       services: Object.fromEntries(
         Object.entries(services).map(([slug, state]) => [slug, {
@@ -571,7 +517,7 @@ export async function listConnectorTools(
 const CONNECTOR_TOOLS_CACHE_MS = 60_000;
 let connectorToolsCache: { at: number; identity: string; services: Record<string, ConnectorToolListing[]> } | null = null;
 /** Cache key per backend, so a config switch never serves the previous backend's tools. */
-function connectorToolsIdentity(cfg: AppConfig, as?: BrokerAccess): string {
+export function connectorToolsIdentity(cfg: AppConfig, as?: BrokerAccess): string {
   const apiKey = as ? null : projectApiKey(cfg);
   if (apiKey) return backendFingerprint("project-tools", apiBase(), apiKey);
   const broker = as ?? brokerAccess();
@@ -701,14 +647,14 @@ async function responseErrorFromBytes(status: number, bytes: Uint8Array): Promis
   return `Composio tools/list: HTTP ${status}`;
 }
 
-export async function connectionStatus(cfg: AppConfig, slugs: string[]) {
+export async function connectionStatus(cfg: AppConfig, slugs: string[], as?: BrokerAccess) {
   const canonicalSlugs = [...new Set(slugs.map(canonicalToolkitSlug))];
-  const apiKey = projectApiKey(cfg);
+  const apiKey = as ? null : projectApiKey(cfg);
   if (!apiKey) {
-    const response = await brokerRequest(`/v1/connectors?${new URLSearchParams({ services: canonicalSlugs.join(",") })}`);
+    const response = await brokerRequest(`/v1/connectors?${new URLSearchParams({ services: canonicalSlugs.join(",") })}`, undefined, as);
     if (!response.ok) await throwBrokerError(response, `Connected apps: HTTP ${response.status}`);
     const body = connectorServicesResponseSchema.parse(await response.json());
-    return requestedServiceRecord(body.services ?? {}, slugs);
+    return requestedServiceRecord(managedServiceStates(body.services ?? {}), slugs);
   }
   const session = await ensureProjectSession(cfg);
   const params = new URLSearchParams({ limit: "50" });
@@ -734,21 +680,7 @@ export async function connectionStatus(cfg: AppConfig, slugs: string[]) {
     slugs.map((slug) => {
       const canonicalSlug = canonicalToolkitSlug(slug);
       const item = bySlug.get(canonicalSlug);
-      const serviceAccounts = accountsBySlug.get(canonicalSlug) ?? [];
-      const selected = item?.connected_account;
-      const selectedId = validAccountId(selected?.id) ? selected.id : undefined;
-      const withSelected = selectedId && !serviceAccounts.some((account) => account.id === selectedId)
-        ? [...serviceAccounts, { id: selectedId, status: selected?.status ?? "ACTIVE" }]
-        : serviceAccounts;
-      const accountState = serviceStateFromAccounts(withSelected);
-      const state = item?.connected_account?.status
-        ?? (item?.is_no_auth ? "ACTIVE" : accountState.status);
-      return [slug, {
-        connected: item?.is_no_auth === true || accountState.connected || /^active$/i.test(state),
-        pending: accountState.pending || /^(initiated|initializing|pending)$/i.test(state),
-        status: state,
-        accounts: accountState.accounts,
-      }];
+      return [slug, serviceStateWithToolkit(accountsBySlug.get(canonicalSlug) ?? [], item)];
     }),
   );
 }
@@ -833,13 +765,23 @@ export async function prepareConnectionAuthConfigs(
   return lines.length ? lines.join(" ") : undefined;
 }
 
-export async function authorizeService(cfg: AppConfig, slug: string, requestedAlias?: string | null, as?: BrokerAccess) {
-  const alias = normalizeAccountAlias(requestedAlias);
+export async function authorizeService(cfg: AppConfig, slug: string, requestedAlias?: string | null, as?: BrokerAccess, reconnectAccountId?: string): Promise<{ url: string; accountId?: string }> {
+  let alias = normalizeAccountAlias(requestedAlias);
   const toolkit = canonicalToolkitSlug(slug);
   const unavailable = managedConnectorUnavailableReason(as ? "managed" : connectionMode(cfg), toolkit);
   if (unavailable) throw inputError(unavailable, 409);
   const apiKey = as ? null : projectApiKey(cfg);
+  const freshAlias = () => `omb-retry-${randomUUID()}`;
+  const requirePartial = (accounts: readonly ConnectedAccountSummary[] | undefined) => {
+    const partial = accounts?.find(account => account.id === reconnectAccountId && account.status === MISSING_PRODUCT_PERMISSION);
+    if (!validAccountId(reconnectAccountId) || !accounts || !partial) {
+      throw inputError("The selected account no longer needs these permissions. Check its current connection and try again.", 409);
+    }
+    if (alias) throw inputError("Reconnect the selected account without reusing an account alias.");
+    alias = productReconnectAlias(toolkit, partial, accounts);
+  };
   if (!apiKey) {
+    if (reconnectAccountId !== undefined) requirePartial((await connectionStatus(cfg, [toolkit], as))[toolkit]?.accounts);
     const request: RequestInit = { method: "POST" };
     if (alias) request.body = JSON.stringify({ alias });
     const response = await brokerRequest(`/v1/connectors/${encodeURIComponent(toolkit)}/authorize`, request, as);
@@ -848,17 +790,33 @@ export async function authorizeService(cfg: AppConfig, slug: string, requestedAl
     }
     if (!response.ok) await throwBrokerError(response, `Connected apps: HTTP ${response.status}`);
     const body = authUrlResponseSchema.parse(await response.json());
-    return { url: trustedAuthUrl(body.url, toolkit) };
+    const id = body.accountId ?? body.connected_account_id;
+    return { url: trustedAuthUrl(body.url, toolkit), ...(validAccountId(id) ? { accountId: id } : {}) };
   }
-  const { session } = await sessionForToolkit(cfg, toolkit);
+  let ready = await sessionForToolkit(cfg, toolkit);
+  if (ready.choice?.productScopeMissing) {
+    ready = await sessionForToolkit(cfg, toolkit, { fresh: true });
+    if (!ready.readError && ready.choice?.productScopeMissing) {
+      const scope = googleProductScope(toolkit)!.split("/").pop()!;
+      throw inputError(serverLine(cfg.language, "server.connect.googleProductConfig", { config: ready.choice.id, scope }), 409);
+    }
+  }
+  const { session } = ready;
   const userId = session.config?.user_id ?? cfg.composio?.userId;
   if (!userId) throw new Error("Composio Session has no user ID");
-  const accounts = await listConnectedAccounts(apiKey, userId, [toolkit]).catch(() => []);
+  const inventory = listConnectedAccounts(apiKey, userId, [toolkit]);
+  const accounts = await (reconnectAccountId === undefined ? inventory.catch(() => []) : inventory);
   const serviceAccounts = accounts.filter((account) =>
     account.toolkit?.slug !== undefined && canonicalToolkitSlug(account.toolkit.slug) === toolkit
   );
-  const plan = planAccountLink(toolkit, serviceAccounts, alias, MULTI_ACCOUNT_CONFIG.max_accounts_per_toolkit, () => `omb-retry-${randomUUID()}`);
+  const summaries = summarizeAccounts(serviceAccounts, [toolkit]).get(toolkit);
+  const partial = summaries?.filter(account => account.status === MISSING_PRODUCT_PERMISSION);
+  if (reconnectAccountId !== undefined) requirePartial(summaries);
+  else if (!alias && summaries && partial?.length) alias = productReconnectAlias(toolkit, partial.length === 1 ? partial[0] : undefined, summaries);
+  const reserved = serviceAccounts.map(account => account.status === MISSING_PRODUCT_PERMISSION ? { ...account, status: "ACTIVE" } : account);
+  const plan = planAccountLink(toolkit, reserved, alias, MULTI_ACCOUNT_CONFIG.max_accounts_per_toolkit, freshAlias);
   if (!plan.ok) throw inputError(plan.error, plan.status);
+  if (plan.replace.length && (reconnectAccountId !== undefined || !requestedAlias && partial?.length)) throw inputError("The new account alias is already in use. Try connecting again.", 409);
   for (const id of plan.replace) await deleteConnectedAccount(apiKey, id);
   const linkRequest: AccountLinkRequest = { toolkit };
   if (plan.alias) linkRequest.alias = plan.alias;
@@ -872,6 +830,7 @@ export async function authorizeService(cfg: AppConfig, slug: string, requestedAl
   let res = await link(session.session_id);
   if (!res.ok) {
     const message = await responseError(res, `Composio authorization: HTTP ${res.status}`);
+    if (res.status === 409) throw inputError(message, 409);
     if (!NEEDS_AUTH_CONFIG.test(message)) throw new Error(message);
     const fresh = await sessionForToolkit(cfg, toolkit, { fresh: true });
     if (!fresh.choice) {
@@ -881,12 +840,13 @@ export async function authorizeService(cfg: AppConfig, slug: string, requestedAl
     res = await link(fresh.session.session_id);
     if (!res.ok) {
       const again = await responseError(res, `Composio authorization: HTTP ${res.status}`);
+      if (res.status === 409) throw inputError(again, 409);
       if (!NEEDS_AUTH_CONFIG.test(again)) throw new Error(again);
       throw inputError(refusedAuthConfigReason(toolkit, authConfigRefusal(fresh.choice.id) ?? again));
     }
   }
   const body = linkResponseSchema.parse(await res.json());
-  return { url: trustedAuthUrl(body.redirect_url, toolkit) };
+  return { url: trustedAuthUrl(body.redirect_url, toolkit), ...(validAccountId(body.connected_account_id) ? { accountId: body.connected_account_id } : {}) };
 }
 
 export interface ToolkitCard {

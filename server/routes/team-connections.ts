@@ -111,10 +111,12 @@ export function createTeamConnectionRoutes(deps: TeamConnectionRouteDeps): Route
       if (app[2] && method === "POST") {
         const refused = deps.policy?.appRefusal(slug);
         if (refused) return json(res, 403, { error: refused, code: "managed_policy" });
+        const body = await readBody(req);
         const access = await deps.host.people.ensureAppsAccess(person, email);
         if (!access) return json(res, 503, { error: "Connected apps aren't available on this Cloud right now. Try again in a minute." });
+        if (!deps.host.personApps().includes(slug)) return json(res, 409, { error: "This app's connection settings changed. Open Connected apps again." });
         try {
-          return json(res, 200, await deps.composio.authorizeService(cfg, slug, null, access));
+          return json(res, 200, await deps.composio.authorizeService(cfg, slug, null, access, body.reconnectAccountId));
         } catch (error) {
           const status = (error as { status?: number }).status;
           return json(res, typeof status === "number" && status >= 400 && status < 500 ? status : 502, { error: error instanceof Error ? error.message : "The app's sign-in couldn't start." });

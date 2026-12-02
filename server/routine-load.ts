@@ -11,13 +11,16 @@ import { cloneAttachments, loadAttachments, loadTimeoutMinutes } from "./routine
 import { isRoutineHoldCause } from "./routine-holds.ts";
 import { MAX_DATE_MS } from "./routine-intervals.ts";
 import { cloneSchedule, loadSchedule } from "./routine-schedules.ts";
+import { loadPageWatch, PAGE_WATCH_INTERVAL } from "./routine-page-watch.ts";
+import { routineTeamBinding } from "./routine-team-binding.ts";
 import type { Routine, RoutineGoalStatus, RoutinePackageStamp, RoutineRequestReceipt, RoutineRun, RoutineTarget } from "./routines.ts";
 
 const persistedSourceThreadId = z.string().trim().min(1).optional().catch(undefined);
 const persistedApprovalCreator = z.string().regex(/^p_[\w-]{22}$/).optional().catch(undefined);
+const persistedCheckKey = z.union([z.string().regex(/^[\w-]{1,128}$/), z.templateLiteral(["page-watch:", z.uuid()])]).optional().catch(undefined);
 
 export function cloneRoutine(routine: Routine): Routine {
-  return { ...routine, schedule: cloneSchedule(routine.schedule), attachments: cloneAttachments(routine.attachments) };
+  return { ...routine, schedule: cloneSchedule(routine.schedule), attachments: cloneAttachments(routine.attachments), ...(routine.pageWatch ? { pageWatch: structuredClone(routine.pageWatch) } : {}), ...(routine.checkTeamBinding ? { checkTeamBinding: structuredClone(routine.checkTeamBinding) } : {}) };
 }
 
 const HASH = /^[a-f0-9]{64}$/;
@@ -96,15 +99,23 @@ export function loadRoutine(routine: Routine, now: number): Routine | null {
   const schedule = loadSchedule(routine.schedule, now);
   if (!schedule) return null;
   const target = loadTarget(routine.target);
+  const sourceThreadId = persistedSourceThreadId.parse(routine.sourceThreadId);
+  const pageWatch = target === "bot" && sourceThreadId && schedule.type === "interval" && schedule.everyMinutes >= PAGE_WATCH_INTERVAL
+    ? loadPageWatch(routine.pageWatch) : undefined;
+  if (routine.pageWatch !== undefined && !pageWatch) return null;
+  const binding = routineTeamBinding.safeParse(routine.checkTeamBinding);
+  if (routine.checkTeamBinding !== undefined && !binding.success) return null;
   const loaded: Routine = {
     ...routine,
+    ...(binding.success ? { checkTeamBinding: binding.data } : {}),
     schedule,
+    pageWatch,
     target,
     groupId: loadGroupId(routine.groupId, target),
     runOn: routine.runOn ?? "maus",
     timeoutMinutes: loadTimeoutMinutes(routine.timeoutMinutes),
     attachments: loadAttachments(routine.attachments),
-    sourceThreadId: persistedSourceThreadId.parse(routine.sourceThreadId),
+    sourceThreadId,
     resultsThreadId: persistedSourceThreadId.parse(routine.resultsThreadId),
     overlap: routine.overlap === "queue" ? "queue" : undefined,
     runOnStartup: routine.runOnStartup === true ? true : undefined,
@@ -114,13 +125,15 @@ export function loadRoutine(routine: Routine, now: number): Routine | null {
     installedPackage: loadInstalledPackage(routine.installedPackage),
     approvalCreator: persistedApprovalCreator.parse(routine.approvalCreator),
     checkedAt: instant(routine.checkedAt),
+    unreadSince: instant(routine.unreadSince),
+    checkPausedAt: instant(routine.checkPausedAt),
     checkTrouble: typeof routine.checkTrouble === "string" && routine.checkTrouble ? routine.checkTrouble.slice(0, 300) : undefined,
     checkTroubleCode: typeof routine.checkTrouble === "string" && routine.checkTrouble && typeof routine.checkTroubleCode === "string" ? routine.checkTroubleCode.slice(0, 80) : undefined,
     wakeAt: instant(routine.wakeAt),
     heldFor: isRoutineHoldCause(routine.heldFor) ? routine.heldFor : undefined,
   };
   delete loaded.failureStreak;
-  return withCheckFields(withoutUndefined(loaded, ["timeoutMinutes", "runOnStartup", "modelSelection", "installedPackage", "approvalCreator", "checkedAt", "checkTrouble", "checkTroubleCode", "wakeAt", "heldFor"]));
+  return withCheckFields(withoutUndefined(loaded, ["timeoutMinutes", "runOnStartup", "modelSelection", "installedPackage", "approvalCreator", "checkedAt", "unreadSince", "checkPausedAt", "checkTrouble", "checkTroubleCode", "wakeAt", "heldFor", "pageWatch"]));
 }
 
 export function cloneRun(run: RoutineRun): RoutineRun {
@@ -147,7 +160,7 @@ export function loadRun(run: RoutineRun): RoutineRun {
     access: run.access === "read-and-draft" ? "read-and-draft" : undefined,
     deliver: run.deliver === "brief" ? "brief" : undefined,
     approvalCreator: persistedApprovalCreator.parse(run.approvalCreator),
-    checkKey: typeof run.checkKey === "string" && /^[\w-]{1,128}$/.test(run.checkKey) ? run.checkKey : undefined,
+    checkKey: persistedCheckKey.parse(run.checkKey),
   };
   return withoutUndefined(loaded, ["timeoutMinutes", "access", "deliver", "approvalCreator", "checkKey"]);
 }

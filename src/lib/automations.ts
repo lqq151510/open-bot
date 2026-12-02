@@ -10,7 +10,7 @@ import type { AppTrigger } from "@/lib/app-triggers";
 import { appProblem, appStatusParts, appWhen, skippedToday } from "@/lib/app-automations";
 import { limitResetWhen } from "@/lib/limit-resets";
 import { routineLineText } from "@/lib/activity-text";
-import { partlyDone } from "@/lib/routine-display";
+import { partlyDone, routineHeldNote } from "@/lib/routine-display";
 import type { OptionCardData } from "@/state/store";
 
 export type AutomationKind = "schedule" | "webhook" | "app";
@@ -253,7 +253,11 @@ function ownerFix(run: RoutineRun): { reason: string; fix: AutomationFix } | nul
  * person, its app needs reconnecting, failed for a reason only the person can fix, or failed twice running. A run that
  * failed and then recovered is Working. */
 export function automationStatus(automation: Pick<Automation, "enabled" | "runs"> & Partial<Pick<Automation, "schedule" | "appTrigger" | "checkTrouble" | "checkTroubleCode">>, now = Date.now()): AutomationStatus {
-  if (!automation.enabled) return isDone(automation, now) ? { state: "done" } : { state: "paused" };
+  if (!automation.enabled) {
+    const reason = routineHeldNote(automation);
+    if (reason) return { state: "paused", reason };
+    return isDone(automation, now) ? { state: "done" } : { state: "paused" };
+  }
   const app = automation.appTrigger && appProblem(automation.appTrigger);
   if (app) return { state: "needs-you", ...app };
   if (automation.checkTrouble) return { state: "needs-you", reason: routineLineText(automation.checkTroubleCode, automation.checkTrouble), fix: SIGNED_OUT.test(automation.checkTrouble) ? "reconnect" : "run" };

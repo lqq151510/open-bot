@@ -9,6 +9,7 @@ import type { WireBot } from "../../shared/wire.ts";
 import { accessOf, parseBotAccess, sameAudience } from "../bot-visibility.ts";
 import type { CloudTeam } from "../cloud-team.ts";
 import { refusalFor } from "../host/bot-access-gate.ts";
+import type { TeamShareRoutines } from "../host/team-share-routines.ts";
 import type { AdminActionRow } from "../admin-activity.ts";
 import type { RequestAuth } from "../request-auth.ts";
 import type { BotRecord, GroupRecord, Store } from "../store.ts";
@@ -27,6 +28,7 @@ export interface BotAccessRouteDeps {
   publicGroupState(group: GroupRecord): unknown;
   broadcast(payload: Record<string, unknown>): void;
   audienceChanged(): void;
+  shareRoutines?: TeamShareRoutines | null;
   /** Settings → Activity: the request is client-scoped, so the admin audit never sees it. */
   record?(auth: RequestAuth, row: Omit<AdminActionRow, "at" | "actor">): void;
 }
@@ -46,9 +48,10 @@ export function settledAccess(bot: BotRecord, next: BotAccess, member: (email: s
 }
 
 /** Stores a bot's sharing with its visibility in the same write, and tells everyone whose view of it changed. */
-export function writeAccess(deps: Pick<BotAccessRouteDeps, "store" | "publicGroupState" | "broadcast" | "audienceChanged">, bot: BotRecord, access: BotAccess): BotRecord | null {
+export function writeAccess(deps: Pick<BotAccessRouteDeps, "store" | "publicGroupState" | "broadcast" | "audienceChanged" | "shareRoutines">, bot: BotRecord, access: BotAccess): BotRecord | null {
   const visibility = visibilityFromAccess(access, botOwner(bot));
   const audienceMoved = !sameAudience(bot.visibility, visibility);
+  const announce = deps.shareRoutines?.prepare(bot, access);
   const updated = deps.store.patchBot(bot.id, { access, visibility });
   if (updated && audienceMoved) {
     for (const group of deps.store.groups.filter((candidate) => candidate.memberIds.includes(updated.id))) {
@@ -57,6 +60,7 @@ export function writeAccess(deps: Pick<BotAccessRouteDeps, "store" | "publicGrou
     deps.broadcast({ kind: "sections", sections: deps.store.sections });
     deps.audienceChanged();
   }
+  if (updated) announce?.(updated);
   return updated;
 }
 
@@ -73,6 +77,7 @@ export function createBotAccessRoutes(deps: BotAccessRouteDeps): RouteHandler {
     if (!parsed.ok) return json(res, 400, { error: parsed.error });
     const current = store.bot(bot.id);
     if (!current) return json(res, 404, userError("serverError.bot.missing"));
+    if (deps.levelOf(auth, current.id) !== "edit") return json(res, 403, refusalFor(current.name, "edit"));
     const settled = settledAccess(current, parsed.access, (email) => people.has(email));
     if (!settled.ok) return json(res, 400, { error: settled.error });
     const before = accessOf(current);

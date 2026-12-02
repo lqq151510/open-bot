@@ -78,6 +78,7 @@ export interface BotMessageRouteDeps {
   usageTriggerFor(auth: RequestAuth): UsageTrigger;
   messageSender(auth: RequestAuth): ResolvedSender | undefined;
   approvalPerson(auth: RequestAuth): string | undefined;
+  draftReview?: Pick<ReturnType<typeof import("../host/outgoing-draft-review.ts").createOutgoingDraftReviewHost>, "owner" | "fromDevice" | "noteRequest">;
   cloudGuestSendRefusal(auth: RequestAuth, threadId: string): string | null;
   cloudThreadRefusal(auth: RequestAuth, threadId: string): string | null;
   cardAnswerRefusal(auth: RequestAuth, threadId: string, requestId: string, behavior: string): string | null;
@@ -330,6 +331,8 @@ export function createBotMessageRoutes(deps: BotMessageRouteDeps): RouteHandler 
       // paired session or the desktop capability proves a person and lifts the webhook block.
       const personPresent = auth.kind === "session" || DESKTOP_MANAGED;
       if (personPresent && sendId && !guarded && !press && !appSent) noteTypedSend(threadId, sendId, text);
+      const draftOwner = !retried && !guarded && !press && !appSent && !pointing && !relayed &&
+        deps.draftReview?.fromDevice(auth, req) ? deps.draftReview.owner(auth, bot.id, threadId) : null;
       if (pressKey) pressesInFlight.set(pressKey, sendId);
       try {
         const effort = readTurnEffort(body.effort);
@@ -339,6 +342,8 @@ export function createBotMessageRoutes(deps: BotMessageRouteDeps): RouteHandler 
           ...(mentions?.length && !press && !appSent ? { mentions } : {}),
           ...(effort && !press && !appSent ? { effort } : {}),
         }, guardedStart);
+        const acceptedId = "message" in receipt ? receipt.message.id : sendId;
+        if (draftOwner && acceptedId) deps.draftReview?.noteRequest(draftOwner, threadId, acceptedId, text);
         press?.settle("queueId" in receipt ? receipt.queueId : undefined);
         appContext?.deliver();
         if (relayed && target && onBehalfOf) relayedReaction(threadId, target.id, onBehalfOf, relayed);

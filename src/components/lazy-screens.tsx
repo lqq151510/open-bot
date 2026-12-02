@@ -1,6 +1,7 @@
 import { useEffect, useState, type ComponentType, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { t } from "@/lib/i18n";
+import { ConnectAppsUnavailable } from "./ConnectAppsUnavailable";
 
 // Not React.lazy: it suspends on every first render even with the chunk loaded (React holds a commit after a fallback
 // up to 300 ms) and rethrows a failed import on every render. Chromium keeps a failed import() in its module map and
@@ -13,6 +14,7 @@ export type LazyScreen<P> = ((props: P) => ReactNode) & {
 export function lazyScreen<Props>(
   name: string,
   load: () => Promise<(props: Props) => ReactNode>,
+  Unavailable: ComponentType = ScreenUnavailable,
 ): LazyScreen<NonNullable<Props>> {
   type P = NonNullable<Props>;
   let ready: ComponentType<P> | undefined;
@@ -40,7 +42,7 @@ export function lazyScreen<Props>(
       };
     }, [Loaded]);
     if (Loaded) return <Loaded {...props} />;
-    return failed ? <ScreenUnavailable /> : null;
+    return failed ? <Unavailable /> : null;
   }
   return Object.assign(Screen, { preload });
 }
@@ -73,7 +75,7 @@ export const InspectorPanel = lazyScreen("InspectorPanel", async () => (await im
 export const KeyboardShortcutsModal = lazyScreen("KeyboardShortcutsModal", async () => (await import("./KeyboardShortcutsModal")).KeyboardShortcutsModal);
 export const LocalVmWorkspace = lazyScreen("LocalVmWorkspace", async () => (await import("./LocalVmWorkspace")).LocalVmWorkspace);
 export const NewBotDialog = lazyScreen("NewBotDialog", async () => (await import("./NewBotDialog")).NewBotDialog);
-export const PluginsPanel = lazyScreen("PluginsPanel", async () => (await import("./PluginsPanel")).PluginsPanel);
+export const PluginsPanel = lazyScreen("PluginsPanel", async () => (await import("./PluginsPanel")).PluginsPanel, ConnectAppsUnavailable);
 export const RemoteAgentSettingsPanel = lazyScreen("RemoteAgentSettingsPanel", async () => (await import("./RemoteAgentSettingsPanel")).RemoteAgentSettingsPanel);
 export const RoomPanel = lazyScreen("RoomPanel", async () => (await import("./room-panel/RoomPanel")).RoomPanel);
 export const RemoteDesktopPanel = lazyScreen("RemoteDesktopPanel", async () => (await import("./remote-desktop-panel")).RemoteDesktopPanel);

@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { appVersion } from "@/lib/app-links";
+import { APP_REPOSITORY, appVersion } from "@/lib/app-links";
 import { setLocale } from "@/lib/i18n";
 import { AboutDialog, aboutVersionLines } from "./AboutDialog";
 
@@ -33,6 +33,14 @@ describe("About", () => {
     const html = about({ location: { host: "bots.example.test" } });
     expect(html).toContain(`>Version ${appVersion()}</p>`);
     expect(html).not.toContain("Connected to");
+  });
+
+  it("links the privacy information and third-party notices to the project's documents", () => {
+    const html = about({ location: { host: "bots.example.test" } });
+    expect(html).toContain(`href="${APP_REPOSITORY}/blob/main/README.md#privacy"`);
+    expect(html).toContain(">Privacy information</a>");
+    expect(html).toContain(`href="${APP_REPOSITORY}/blob/main/NOTICE"`);
+    expect(html).toContain(">Third-party notices</a>");
   });
 
   it("in an app too old to say which version it is, keeps the page's version as before", () => {

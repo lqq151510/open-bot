@@ -10,6 +10,9 @@ export interface ConnectorCardData {
   resumeKey: string;
   /** Account alias supplied by the agent when adding a second account. */
   alias?: string;
+  /** Identifies this sign-in attempt across restarts. Provider account details are kept on the server. */
+  authorizationAttempt?: string;
+  errorCode?: "missing_product_permission";
   error?: string;
   dismissed?: boolean;
   /** A newer card for the same request replaced this one: it is hidden as `dismissed` is, and nothing waits on it. */

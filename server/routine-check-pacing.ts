@@ -8,6 +8,7 @@ export const CHECK_BOOT_HOLD_MS = 2 * 60_000;
 /** AI runs a routine's checks may start in any 24 hours: email triage and meeting prep together. */
 export const CHECK_RUNS_PER_DAY = 24;
 const DAY_MS = 24 * 60 * 60_000;
+export const unreadForDay = (since: number | undefined, now: number): boolean => since !== undefined && now - since >= DAY_MS;
 const BACKOFF_FIRST_MS = 15 * 60_000;
 const BACKOFF_MAX_MS = 4 * 60 * 60_000;
 

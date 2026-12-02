@@ -14,6 +14,7 @@ import { NO, YES } from "../../shared/call-consent";
 import { dismissStartPrompt, hangUpLiveCall, isLiveCallRunning, startLiveCall, useLiveMedia } from "@/lib/live-call-media";
 import { t } from "@/lib/i18n";
 import { speaker } from "@/lib/tts";
+import { writtenCallRequest } from "@/lib/call-record";
 import { localSystemVoiceActive } from "@/lib/local-voice";
 import { useSpeech } from "@/lib/tts/useSpeech";
 import { pushToTalkKeys, usePushToTalk } from "@/lib/push-to-talk";
@@ -95,6 +96,8 @@ export function CallTargetButton({
   const media = useLiveMedia();
   const liveThreadId = liveCapable ? threadId : undefined;
   const canLive = liveThreadId !== undefined;
+  const task = state.bots.find((bot) => bot.id === targetId)?.tasks?.find((item) => item.threadId === liveThreadId);
+  const allowTranscript = canLive && !task?.sharedChat && !task?.routineRunId;
   // Check Live first: startCall also marks the target as on a call.
   const liveRunning = isLiveCallRunning(media.phase);
   const onLiveCall = canLive && liveRunning && media.botId === targetId;
@@ -175,12 +178,12 @@ export function CallTargetButton({
 
   useEffect(() => () => dismissStartPrompt(targetId), [targetId]);
 
-  const start = (next: CallMode) => {
+  const start = (next: CallMode, keepTranscript = false) => {
     setHelpOpen(false);
     setMenuOpen(false);
     if (next === "live" && liveThreadId !== undefined) {
       onStart("live");
-      void startLiveCall({ botId: targetId, threadId: liveThreadId });
+      void startLiveCall({ botId: targetId, threadId: liveThreadId, ...(keepTranscript ? { keepTranscript: true } : {}) });
       return;
     }
     if (!turnsReady) {
@@ -192,16 +195,16 @@ export function CallTargetButton({
   };
 
   // The Simple composer's + menu: the same choice as this button's own call-mode menu, which it replaces there.
-  const requestedStart = useRef<(next: CallMode) => void>(() => {});
-  requestedStart.current = (next) => {
+  const requestedStart = useRef<(next: CallMode, keepTranscript?: boolean) => void>(() => {});
+  requestedStart.current = (next, keepTranscript) => {
     // Hidden below while Live's line is held on another device: the + menu must not start a second call either.
     if (active || liveElsewhere || (next === "live" && !canLive) || lineHeldElsewhere) return;
     closePopovers();
     setCallMode(next);
-    start(next);
+    start(next, keepTranscript);
   };
   const answersPlusMenu = placement !== "panel";
-  useEffect(() => answersPlusMenu ? onCallStartRequest(targetId, (next) => requestedStart.current(next)) : undefined, [targetId, answersPlusMenu]);
+  useEffect(() => answersPlusMenu ? onCallStartRequest(targetId, (next, keepTranscript) => requestedStart.current(next, keepTranscript)) : undefined, [targetId, answersPlusMenu]);
 
   const popoverOpen = helpOpen || menuOpen || startPrompt;
   useEffect(() => {
@@ -318,6 +321,7 @@ export function CallTargetButton({
           placement={placement}
           cloudHome={cloudHome}
           onClose={closePopovers}
+          onKeepTranscript={allowTranscript ? () => { setCallMode("live"); start("live", true); } : undefined}
           onChoose={(next) => {
             setCallMode(next);
             start(next);
@@ -396,13 +400,14 @@ export function CallTargetButton({
   );
 }
 
-export function CallModeMenu({ id, mode, onChoose, onClose, placement = "header", cloudHome = false, turnsUnavailable = null }: {
+export function CallModeMenu({ id, mode, onChoose, onKeepTranscript, onClose, placement = "header", cloudHome = false, turnsUnavailable = null }: {
   id: string;
   mode: CallMode;
   turnsUnavailable?: CallCapabilityHelp | null;
   placement?: CallButtonPlacement;
   cloudHome?: boolean;
   onChoose: (mode: CallMode) => void;
+  onKeepTranscript?: () => void;
   onClose: () => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -449,6 +454,10 @@ export function CallModeMenu({ id, mode, onChoose, onClose, placement = "header"
           </button>
         );
       })}
+      {onKeepTranscript && <button type="button" role="menuitem" onClick={onKeepTranscript}
+        className="w-full rounded-md px-2 py-1.5 text-start text-[13px] text-ink hover:bg-menu-hover">
+        {t("call.live.keepThisTranscript")}
+      </button>}
     </div>
   );
 }
@@ -488,6 +497,7 @@ function Call({ bot }: { bot: Bot }) {
   );
 
   const spokenIds = useRef<Set<string>>(new Set());
+  const writtenConfirmations = useRef(new Set<string>());
   const started = useRef(false);
   if (!started.current) {
     started.current = true;
@@ -693,8 +703,8 @@ function Call({ bot }: { bot: Bot }) {
       };
       spokenIds.current.add(approval.message.id);
       const skillPrompt = approval.message.card?.skillRequest?.action === "update"
-        ? `${bot.name} wants to update a learned skill. Open this chat to review the complete skill before replacing the current version. You can say no to deny it.`
-        : `${bot.name} wants to enable a new learned skill. Open this chat to review the complete skill before enabling it. You can say no to deny it.`;
+        ? `I want to update a learned skill. Open this chat to review the complete skill before replacing the current version. You can say no to deny it.`
+        : `I want to enable a new learned skill. Open this chat to review the complete skill before enabling it. You can say no to deny it.`;
       void sayThenListen(isSkillApproval(approval) && !titledCard(approval.message.card) ? skillPrompt : spokenApprovalPrompt(approval, bot.name));
       return;
     }
@@ -709,7 +719,7 @@ function Call({ bot }: { bot: Bot }) {
       const choices = question.card.options.length
         ? ` The options are ${question.card.options.join(", ")}.`
         : "";
-      void sayThenListen(`${bot.name} asks: ${detail}${/[.!?]$/.test(detail) ? "" : "."}${choices}`);
+      void sayThenListen(`${detail}${/[.!?]$/.test(detail) ? "" : "."}${choices}`);
       return;
     }
     const fresh = messages.filter((m) => !spokenIds.current.has(m.id));
@@ -719,7 +729,12 @@ function Call({ bot }: { bot: Bot }) {
     for (const m of fresh) spokenIds.current.add(m.id);
 
     if (reply?.text) {
-      void sayThenListen(reply.text);
+      const written = writtenCallRequest(messages, reply);
+      if (!written) void sayThenListen(reply.text);
+      else if (!writtenConfirmations.current.has(written)) {
+        writtenConfirmations.current.add(written);
+        void sayThenListen(t("call.turns.writtenReply"));
+      }
     } else if (chip?.tool?.spoken && phase === "working") {
       void say(chip.tool.spoken).then((stillMine) => {
         if (stillMine && phaseRef.current === "speaking") move("working");

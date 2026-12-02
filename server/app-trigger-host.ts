@@ -10,7 +10,7 @@ import { AppTriggerRequestService, type AppTriggerRequestStore } from "./app-tri
 import { AppTriggerError, AppTriggerManager, type AppTriggerPatch } from "./app-triggers.ts";
 import type { RosterMember } from "./peer-roster.ts";
 import type { RequestAuth } from "./request-auth.ts";
-import type { RoutineManager } from "./routines.ts";
+import type { Routine, RoutineManager } from "./routines.ts";
 import { PASS, type RouteContext, type RouteHandler } from "./routes/table.ts";
 import { listTriggers, triggerTarget } from "./trigger-tools.ts";
 import { addressFor } from "./webhook-address.ts";
@@ -164,7 +164,7 @@ export function createAppTriggerHost(deps: AppTriggerHostDeps) {
   };
 
   /** The bot's side: trigger_info list and events, for the bot whose turn holds the capability. */
-  const internalRoutes = (context: InternalTriggerContext): RouteHandler => async ({ res, url, path, method, json }: RouteContext) => {
+  const internalRoutes = (context: InternalTriggerContext & { privateRoutineVisible(routine: Routine): boolean }): RouteHandler => async ({ res, url, path, method, json }: RouteContext) => {
     if (method !== "GET" || (path !== "/api/internal/triggers" && path !== "/api/internal/trigger-events")) return PASS;
     if (!context.ownsThread(context.from.id, context.threadId)) return json(res, 403, { error: "source conversation does not belong to sender" });
     if (path === "/api/internal/trigger-events") {
@@ -179,7 +179,8 @@ export function createAppTriggerHost(deps: AppTriggerHostDeps) {
     if ("error" in target) return json(res, target.status, { error: target.error });
     const ownerId = target.forBot?.botId ?? context.from.id;
     const listing = listTriggers({
-      botId: ownerId, triggerId: url.searchParams.get("triggerId") ?? undefined, routines: deps.routines().listRoutines(),
+      botId: ownerId, triggerId: url.searchParams.get("triggerId") ?? undefined,
+      routines: deps.routines().listRoutines().filter(context.privateRoutineVisible),
       webhooks: deps.webhooks.list(), appTriggers: manager.list(), runs: deps.routines().listRuns(), timeZone: deps.timeZone(), now: Date.now(),
     });
     const shown = listing.trigger;

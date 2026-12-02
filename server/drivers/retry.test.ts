@@ -3,6 +3,23 @@ import { describe, expect, it } from "vitest";
 import { BACKOFF_BASE_MS, RETRY_MAX_ATTEMPTS, classifyError, computeBackoff } from "./retry.ts";
 
 describe("classifyError", () => {
+  it.each([
+    "HTTP 502: context_length_exceeded",
+    "maximum context length is 512 tokens; requested 640",
+    "503: prompt exceeds the max tokens for this model",
+    "context window token limit reached",
+    "413: ContextWindowExceeded",
+  ])("stops on model context exhaustion (%s)", (text) => {
+    expect(classifyError(new Error(text))).toEqual({ transient: false, reason: "context_overflow" });
+    expect(classifyError({ exitCode: 1, stderr: text })).toEqual({ transient: false, reason: "context_overflow" });
+  });
+
+  it("keeps temporary resource limits and request bytes separate from model context", () => {
+    expect(classifyError({ text: "503 RESOURCE_EXHAUSTED: temporary resource shortage" })).toEqual({ transient: true, reason: "server_error" });
+    expect(classifyError({ text: "429 rate limit reached for tokens per minute" })).toEqual({ transient: true, reason: "rate_limited" });
+    expect(classifyError({ text: "413 Request Entity Too Large" }).reason).toBe("unknown");
+  });
+
   it("does not retry a provider safety block even inside a 503 or rate-limit error", () => {
     for (const text of ["HTTP 503: blocked by our safety systems", "429: safety monitoring paused this task"]) {
       expect(classifyError({ text })).toEqual({ transient: false, reason: "provider_safety" });

@@ -92,12 +92,16 @@ function parseQuestion(value: unknown): AskQuestion | null {
   const question = text(value.question, MAX_QUESTION_TEXT);
   if (!question) return null;
   const options: AskQuestionOption[] = [];
-  const seen = new Set<string>();
+  const byLabel = new Map<string, AskQuestionOption>();
   for (const raw of Array.isArray(value.options) ? value.options : []) {
     const option = parseOption(raw);
-    // Duplicate labels: the answer text could not say which row was picked.
-    if (!option || seen.has(option.label)) continue;
-    seen.add(option.label);
+    if (!option) continue;
+    const existing = byLabel.get(option.label);
+    if (existing) {
+      if (existing.description !== option.description) delete existing.description;
+      continue;
+    }
+    byLabel.set(option.label, option);
     options.push(option);
     if (options.length === MAX_OPTIONS) break;
   }

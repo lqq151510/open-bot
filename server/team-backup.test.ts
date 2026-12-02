@@ -60,6 +60,15 @@ function fixture() {
 describe("additive portable team backups", () => {
   beforeEach(() => rmSync(DATA_DIR, { recursive: true, force: true }));
 
+  it("warns that an owner's private page watch is left out of a portable backup", () => {
+    const { store, routines } = fixture();
+    const daily = routines.listRoutines().find((routine) => routine.name === "Daily")!;
+    const backup = createTeamBackup(store, [...routines.listRoutines(), { ...daily, id: "watch", name: "Update watch",
+      pageWatch: { cooldownMinutes: 30, sources: [{ url: "https://example.com/updates", fingerprint: "a".repeat(64), readAt: 1 }] } }], "Team");
+    expect(backup.warnings).toContain("Routine “Update watch” watches public pages in its owner's chat and is left out of this backup.");
+    expect(backup.routines.map((routine) => routine.name)).not.toContain("Update watch");
+  });
+
   it("keeps fixed goal-history codes through two export/import cycles, without restoring a live card", () => {
     const { store, routines, chief } = fixture();
     store.appendMessage(chief.threadId, { role: "bot", kind: "goal.run", text: "Goal completed: Model's outcome", goalRun: {

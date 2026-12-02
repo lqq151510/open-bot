@@ -80,6 +80,24 @@ export function joinFragments(fragments: string[]): string {
   return fragments.join("").replace(/\s+/g, " ").trim();
 }
 
+export function wantsReplyInChat(request: string): boolean {
+  if (/\b(?:don['’]t|do not|never) (?:write|leave|put|send|post|paste|drop|type)\b|(?:别|不要|不用)(?:把.{0,30})?(?:发|發|写|寫|贴|貼|放|留)/iu.test(request)) return false;
+  if (/\b(?:and|also)\s+(?:please\s+)?read\b|(?:也|再)(?:给我|給我)?(?:读|讀|念)(?:一遍|一下|出来|出來|给我|給我)/iu.test(request)) return false;
+  if (/^\s*(?:what|when|where|who|why|how) (?:did|do|was|were|is|are)\b/iu.test(request)) return false;
+  const destination = /\b(?:in|into|to) (?:the |our |this |my )?chat\b|(?:聊天(?:里|裏|裡|中|框|窗口|记录|記錄|室)|对话(?:框|里|中)|對話(?:框|裡|中))/iu;
+  const delivery = /\b(?:write|leave|put|send|post|paste|drop|type)\b|(?:发|發|写|寫|贴|貼|放|留)/iu;
+  return destination.test(request) && delivery.test(request);
+}
+
+export const LIVE_SPEED_MIN = 0.5;
+export const LIVE_SPEED_MAX = 2;
+export const LIVE_SPEED_STEP = 0.25;
+
+export function livePlaybackSpeed(speed: number | undefined): number {
+  if (speed === undefined || !Number.isFinite(speed) || speed < LIVE_SPEED_MIN || speed > LIVE_SPEED_MAX) return 1;
+  return Math.round(speed / LIVE_SPEED_STEP) * LIVE_SPEED_STEP;
+}
+
 /** GPT-Live caps each append at 500 tokens. A 500 UTF-8 byte budget is
  * conservative even for emoji/CJK, unlike a prose-only character estimate.
  * Byte-level tokenization cannot produce more tokens than input bytes. */

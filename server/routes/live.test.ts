@@ -56,6 +56,8 @@ function deps(overrides: Partial<LiveRouteDeps> = {}): LiveRouteDeps & { saved: 
       deviceRevoked: vi.fn((device: string) => (device === "phone-1" ? { ...call, client: "ios" as const, status: "ending" as const } : null)),
     },
     resolveTarget: (botId, threadId) => (botId === "bot1" && (threadId ?? "t1") === "t1" ? { botId, botName: "Ada", threadId: threadId ?? "t1" } : null),
+    privateTranscript: () => true,
+    transcriptPage: () => undefined,
     settings: () => ({ configured: true, voice: "marin", voiceSpeed: 1, voiceLanguage: "auto", readTypedReplies: true, idleMinutes: 5 }),
     saveSettings: vi.fn(async (patch: SettingsPatch): Promise<LiveSettings> => {
       saved.push(patch);
@@ -72,6 +74,14 @@ describe("live routes", () => {
     expect(res.status).toBe(201);
     expect(res.body).toEqual({ call: expect.objectContaining({ callId: "c1" }), transport: { type: "webrtc", sdp: "answer" } });
     expect(d.calls.start).toHaveBeenCalledWith(expect.objectContaining({ botId: "bot1", botName: "Ada", threadId: "t1", client: "ios", sdp: "v=0\r\n" }));
+  });
+  it("refuses full text in shared chats and keeps the ordinary call available", async () => {
+    const d = deps({ privateTranscript: () => false });
+    const body = { botId: "bot1", sdp: "v=0", client: "desktop" };
+    expect((await request(d, "POST", "/api/live/session", { ...body, keepTranscript: true })).status).toBe(403);
+    expect(d.calls.start).not.toHaveBeenCalled();
+    expect((await request(d, "GET", "/api/live/transcript?botId=bot1&threadId=t1&callId=c1&page=1")).status).toBe(404);
+    expect((await request(d, "POST", "/api/live/session", body)).status).toBe(201);
   });
   it("starts the call as the person who asked", async () => {
     const d = deps();
@@ -137,9 +147,17 @@ describe("live routes", () => {
     expect((await request(d, "PATCH", "/api/live/settings", { idleMinutes: 0 })).status).toBe(400);
     expect((await request(d, "PATCH", "/api/live/settings", { idleMinutes: 61 })).status).toBe(400);
     expect((await request(d, "PATCH", "/api/live/settings", { voice: "Marin!" })).status).toBe(400);
-    expect((await request(d, "PATCH", "/api/live/settings", { voiceSpeed: 2 })).status).toBe(400);
+    expect((await request(d, "PATCH", "/api/live/settings", { voiceSpeed: 2.25 })).status).toBe(400);
+    expect((await request(d, "PATCH", "/api/live/settings", { voiceSpeed: 1.1 })).status).toBe(400);
     expect((await request(d, "PATCH", "/api/live/settings", { voiceLanguage: "fr" })).status).toBe(400);
     expect(d.saved).toEqual([{ idleMinutes: 10, readTypedReplies: false, voiceSpeed: 1.25, voiceLanguage: "zh" }]);
+  });
+  it("accepts each quarter-speed setting including both endpoints", async () => {
+    const d = deps();
+    for (const voiceSpeed of [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]) {
+      const response = await request(d, "PATCH", "/api/live/settings", { voiceSpeed });
+      expect(response).toMatchObject({ status: 200, body: { live: { voiceSpeed } } });
+    }
   });
   it("saves an Azure provider, endpoint and deployment, refusing a host the key must not reach", async () => {
     const d = deps();

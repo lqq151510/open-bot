@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { z } from "zod";
 
 import { AUTH_CONFIG_ID } from "../shared/connector-availability.ts";
+import { hasGoogleProductScope } from "./composio-account-state.ts";
 import { writeFileAtomic } from "./atomic.ts";
 import { DATA_DIR } from "./config.ts";
 
@@ -55,6 +56,7 @@ const authConfigItemSchema = z.object({
   status: z.string().nullable().optional(),
   is_composio_managed: z.boolean().optional(),
   is_enabled_for_tool_router: z.boolean().nullable().optional(),
+  credentials: z.object({ scopes: z.unknown().optional() }).nullish().catch(undefined),
   created_at: z.string().nullable().optional(),
   last_updated_at: z.string().nullable().optional(),
   toolkit: z.object({ slug: z.string().optional() }).optional(),
@@ -74,6 +76,7 @@ interface ProjectAuthConfig {
   type: string;
   toolRouter: boolean;
   created: string;
+  productScopeMissing?: true;
 }
 
 interface AuthConfigListing {
@@ -95,6 +98,7 @@ export interface AuthConfigChoice {
   of: number;
   /** A bot named this one; otherwise it is the most recently created. */
   named: boolean;
+  productScopeMissing?: true;
 }
 
 export interface ProjectAuthConfigs {
@@ -125,11 +129,14 @@ async function readListing(apiKey: string): Promise<AuthConfigListing> {
     for (const item of body.items ?? []) {
       const slug = item.toolkit?.slug ? canonicalToolkitSlug(item.toolkit.slug) : "";
       if (!slug || !item.id || !usableConfig(item)) continue;
+      const scopes = item.credentials?.scopes;
+      const explicit = typeof scopes === "string" ? scopes.trim().length > 0 : Array.isArray(scopes) && scopes.some(scope => typeof scope === "string" && scope.trim());
       byToolkit.set(slug, [...byToolkit.get(slug) ?? [], {
         id: item.id,
         type: item.type || "custom",
         toolRouter: item.is_enabled_for_tool_router === true,
         created: item.created_at || item.last_updated_at || "",
+        ...(explicit && hasGoogleProductScope(slug, scopes) === false ? { productScopeMissing: true } : {}),
       }]);
     }
     const next = body.next_cursor ?? undefined;
@@ -184,7 +191,8 @@ export async function projectAuthConfigs(apiKey: string, options: { fresh?: bool
     const configs = entry.listing.byToolkit.get(slug)!;
     const named = configs.find((config) => config.id === picked[slug]);
     const chosen = named ?? configs[0]!;
-    choices[slug] = { id: chosen.id, type: chosen.type, toolRouter: chosen.toolRouter, of: configs.length, named: Boolean(named) };
+    choices[slug] = { id: chosen.id, type: chosen.type, toolRouter: chosen.toolRouter, of: configs.length,
+      named: Boolean(named), ...(chosen.productScopeMissing ? { productScopeMissing: true } : {}) };
     const logKey = `${project}:${slug}`;
     if (configs.length > 1 && !named && loggedChoices.get(logKey) !== chosen.id) {
       loggedChoices.set(logKey, chosen.id);

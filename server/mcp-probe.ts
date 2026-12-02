@@ -1,4 +1,6 @@
+import { existsSync } from "node:fs";
 import { APP_EXTENSION_KEY } from "../shared/app.ts";
+import type { McpStartupIssue } from "../shared/mcp-startup.ts";
 import { augmentedPath } from "./env-path.ts";
 import {
   PROVIDER_CREDENTIAL_ENV,
@@ -9,7 +11,7 @@ import { UI_EXTENSION, withUiExtension } from "./mcp-app-observer.ts";
 import { MAX_REMOTE_MCP_BYTES, McpHttpError, McpRpcError, REMOTE_MCP_STARTUP_MS, RemoteMcpClient } from "./mcp-http.ts";
 import { discoverMcpAuth } from "./mcp-oauth-discovery.ts";
 import { isRemoteMcpServer, type StoredMcpServer, type StoredRemoteMcpServer, type StoredStdioMcpServer } from "./mcp-registry.ts";
-import { killCliTree, spawnCli } from "./procs.ts";
+import { killCliTree, resolveCli, spawnCli } from "./procs.ts";
 
 export interface McpProbeTool {
   name: string;
@@ -25,7 +27,7 @@ export type McpProbeResult =
   /** `auth: "required"`: the server wants a sign-in. Either it refused initialize or tools/list with HTTP 401 and offers
    * OAuth, or it listed tools for a caller with no credentials and refused a tool call with HTTP 401 from behind an
    * RFC 9728 protected-resource document. */
-  | { ok: false; error: string; auth?: "required"; reason?: McpProbeFailure; status?: number };
+  | { ok: false; error: string; auth?: "required"; reason?: McpProbeFailure; status?: number; startupIssue?: McpStartupIssue };
 
 export const SIGN_IN_REQUIRED = "This server needs you to sign in.";
 /** A tool name no server defines, so calling it runs nothing and the answer says only whether tool calls need a sign-in.
@@ -61,12 +63,26 @@ export function probeEnvironment(server: Pick<StoredStdioMcpServer, "env">): Nod
   return env;
 }
 
-function publicProbeError(kind: "spawn" | "timeout" | "protocol" | "closed" | "cancelled"): string {
-  if (kind === "spawn") return "Could not start this command. Check that it is installed and executable.";
-  if (kind === "timeout") return "The server did not answer in time.";
-  if (kind === "closed") return "The server stopped before the MCP handshake finished.";
-  if (kind === "cancelled") return "Connection test was cancelled.";
-  return "The command did not return a valid MCP tools list.";
+const CANCELLED_PROBE = "Connection test was cancelled.";
+const PROBE_TIMEOUT = "The server did not answer in time.";
+const STARTUP_ERRORS: Record<McpStartupIssue, string> = {
+  "command-not-found": "Could not start this command. Check that it is installed and executable.",
+  "not-executable": "Could not start this command. Check that it is installed and executable.",
+  "exited": "The server stopped before the MCP handshake finished.",
+  "protocol": "The command did not return a valid MCP response.",
+  "timeout": PROBE_TIMEOUT,
+  "unknown": "Could not start this command. Check that it is installed and executable.",
+};
+
+function startupFailure(startupIssue: McpStartupIssue): McpProbeResult {
+  return { ok: false, error: STARTUP_ERRORS[startupIssue], startupIssue, ...(startupIssue === "timeout" ? { reason: "timeout" as const } : {}) };
+}
+
+function spawnIssue(error: NodeJS.ErrnoException, command: string, cwd?: string): McpStartupIssue {
+  if (error.path !== command || (cwd && !existsSync(cwd))) return "unknown";
+  if (error.code === "ENOENT") return "command-not-found";
+  if (error.code === "EACCES" || error.code === "EPERM" || error.code === "ENOEXEC") return "not-executable";
+  return "unknown";
 }
 
 function redactConfiguredValues(value: string, secrets: Record<string, string>): string {
@@ -146,7 +162,7 @@ async function probeRemoteMcpServer(
   signal?: AbortSignal,
   options: McpProbeOptions = {},
 ): Promise<McpProbeResult> {
-  if (signal?.aborted) return { ok: false, error: publicProbeError("cancelled") };
+  if (signal?.aborted) return { ok: false, error: CANCELLED_PROBE };
   const timeout = new AbortController();
   const timer = setTimeout(() => timeout.abort(), timeoutMs);
   const combined = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
@@ -165,8 +181,8 @@ async function probeRemoteMcpServer(
     const secrets = server.oauth?.clientSecret ? { ...server.headers, "oauth.clientSecret": server.oauth.clientSecret } : server.headers;
     return { ok: true, ...publicTools(tools, secrets) };
   } catch (error) {
-    if (signal?.aborted) return { ok: false, error: publicProbeError("cancelled") };
-    if (timeout.signal.aborted) return { ok: false, error: publicProbeError("timeout"), reason: "timeout" };
+    if (signal?.aborted) return { ok: false, error: CANCELLED_PROBE };
+    if (timeout.signal.aborted) return { ok: false, error: PROBE_TIMEOUT, reason: "timeout" };
     if (error instanceof McpHttpError && error.status === 401 && await asksForSignIn(server.url, error, "connect", signal)) {
       return { ok: false, auth: "required", error: SIGN_IN_REQUIRED };
     }
@@ -200,20 +216,22 @@ function probeStdioMcpServer(
 ): Promise<McpProbeResult> {
   return new Promise((resolve) => {
     if (signal?.aborted) {
-      resolve({ ok: false, error: publicProbeError("cancelled") });
+      resolve({ ok: false, error: CANCELLED_PROBE });
       return;
     }
 
     let child: ReturnType<typeof spawnCli>;
+    let cwd: string | undefined;
     try {
+      cwd = options.asBot ? options.asBot.cwd : process.cwd();
       child = spawnCli(server.command, server.args, {
-        ...(options.asBot ? (options.asBot.cwd ? { cwd: options.asBot.cwd } : {}) : { cwd: process.cwd() }),
+        ...(cwd ? { cwd } : {}),
         env: probeEnvironment(server),
         stdio: ["pipe", "pipe", "pipe"],
         ...(options.asBot ? { box: { ...(options.asBot.id ? { botId: options.asBot.id } : {}), allowEnv: Object.keys(server.env) } } : {}),
       });
     } catch {
-      resolve({ ok: false, error: publicProbeError("spawn") });
+      resolve(startupFailure("unknown"));
       return;
     }
 
@@ -222,7 +240,7 @@ function probeStdioMcpServer(
     let initialized = false;
     let uiExtension: "ok" | "refused" | "unknown" = options.extension ? "ok" : "unknown";
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const onAbort = () => finish({ ok: false, error: publicProbeError("cancelled") });
+    const onAbort = () => finish({ ok: false, error: CANCELLED_PROBE });
     const finish = (result: McpProbeResult) => {
       if (settled) return;
       settled = true;
@@ -235,7 +253,7 @@ function probeStdioMcpServer(
       try {
         child.stdin.write(`${JSON.stringify(frame)}\n`);
       } catch {
-        finish({ ok: false, error: publicProbeError("closed") });
+        finish(startupFailure("unknown"));
       }
     };
     const splitter = createLineSplitter((line) => {
@@ -253,16 +271,20 @@ function probeStdioMcpServer(
         write({ jsonrpc: "2.0", id: 3, method: "initialize", params: INITIALIZE });
         return;
       }
-      if ((value.id === 1 || (value.id === 3 && uiExtension === "refused")) && value.result && !initialized) {
+      if ((value.id === 1 || (value.id === 3 && uiExtension === "refused")) && !initialized) {
+        if (!value.result || typeof value.result !== "object" || Array.isArray(value.result) || value.error !== undefined) {
+          finish(startupFailure("protocol"));
+          return;
+        }
         initialized = true;
         write({ jsonrpc: "2.0", method: "notifications/initialized" });
         write({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
         return;
       }
-      if (value.id !== 2) return;
+      if (value.id !== 2 || !initialized) return;
       const result = value.result as { tools?: unknown } | undefined;
       if (!Array.isArray(result?.tools)) {
-        finish({ ok: false, error: publicProbeError("protocol") });
+        finish(startupFailure("protocol"));
         return;
       }
       observeProbe(options, result.tools, uiExtension);
@@ -270,21 +292,21 @@ function probeStdioMcpServer(
     });
 
     timer = setTimeout(() => {
-      finish({ ok: false, error: publicProbeError("timeout"), reason: "timeout" });
+      finish(startupFailure("timeout"));
     }, timeoutMs);
     signal?.addEventListener("abort", onAbort, { once: true });
     child.stdout.on("data", (chunk: Buffer) => {
       stdoutBytes += chunk.byteLength;
       if (stdoutBytes > MAX_STDOUT_BYTES) {
-        finish({ ok: false, error: publicProbeError("protocol") });
+        finish(startupFailure("protocol"));
         return;
       }
       splitter.push(chunk);
     });
     // Drain without retaining: child stderr often contains secrets.
     child.stderr.resume();
-    child.once("error", () => finish({ ok: false, error: publicProbeError("spawn") }));
-    child.once("close", () => finish({ ok: false, error: publicProbeError("closed") }));
+    child.once("error", (error: NodeJS.ErrnoException) => finish(startupFailure(spawnIssue(error, resolveCli(server.command, server.args).command, cwd))));
+    child.once("close", () => finish(startupFailure("exited")));
 
     if (signal?.aborted) {
       onAbort();

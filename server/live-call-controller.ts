@@ -1,13 +1,14 @@
 // Nothing said on the call is logged; the summary line has counters only.
 import { randomUUID } from "node:crypto";
+import { KeptCallTranscript } from "./live-call-record.ts";
 import { spokenConsent } from "../shared/call-consent.ts";
 import {
   LIVE_COPY, liveCardKind, liveStepLabel, spokenApprovalPrompt, spokenConnectorPrompt, spokenQuestionPrompt, spokenReviewPrompt, spokenSecretPrompt, spokenSignInPrompt,
 } from "../shared/live-approval.ts";
-import { clampAppend, commentaryChunks, LiveTranscript } from "../shared/live-call.ts";
+import { clampAppend, commentaryChunks, livePlaybackSpeed, LiveTranscript, wantsReplyInChat } from "../shared/live-call.ts";
 import { signInWaits } from "../shared/sign-in-request.ts";
 import type { LiveCallRecord, LiveCallState, LiveClient, LiveEndReason, LiveProvider } from "../shared/wire.ts";
-import { LIVE_NEEDS_KEY, liveAuthHeaders, liveCallSummaryLine, liveProviderName, LiveSessionError, liveVoice, spokenHangUp, type LiveEndpoint } from "./live-call.ts";
+import { LIVE_NEEDS_KEY, liveAuthHeaders, liveCallSummaryLine, liveProviderName, liveSpeechPace, LiveSessionError, liveVoice, spokenHangUp, type LiveEndpoint } from "./live-call.ts";
 import type { RequestAuth } from "./request-auth.ts";
 import type { Message, StoreChange } from "./store.ts";
 
@@ -50,13 +51,14 @@ export interface LiveCallDeps {
   activity(botId: string, threadId: string): LiveActivity;
   broadcast(frame: { kind: "live.call"; botId: string; threadId: string; call: LiveCallState | null }): void;
   /** `endpoint` null, or a `setupProblem`, refuses the call with that message (409). */
-  settings(): { key: string; endpoint: LiveEndpoint | null; setupProblem?: string | null; provider?: LiveProvider; voice: string; voiceLanguage: "auto" | "en" | "zh"; readTypedReplies: boolean; idleMinutes: number };
+  settings(): { key: string; endpoint: LiveEndpoint | null; setupProblem?: string | null; provider?: LiveProvider; voice: string; voiceSpeed?: number; voiceLanguage: "auto" | "en" | "zh"; readTypedReplies: boolean; idleMinutes: number };
   /** Why this caller may not hold a call through Azure OpenAI; null when they may. Required, so no wiring can leave it out. */
   azureRefusal(auth: RequestAuth): string | null;
-  createSession(input: { key: string; endpoint: LiveEndpoint; sdp: string; botId: string; threadId: string; voice: string; voiceLanguage: "auto" | "en" | "zh" }): Promise<{ sessionId: string; sdp: string }>;
+  createSession(input: { key: string; endpoint: LiveEndpoint; sdp: string; botId: string; threadId: string; voice: string; voiceSpeed?: number; voiceLanguage: "auto" | "en" | "zh" }): Promise<{ sessionId: string; sdp: string }>;
   openSocket(url: string, key: string, endpoint: LiveEndpoint): LiveSocket;
   attachUrl(sessionId: string, endpoint: LiveEndpoint): string;
   speakable(text: string): string[];
+  recordTranscriptPage?(botId: string, threadId: string, callId: string, text: string): void;
   recordCall?(input: { threadId: string; botName: string; record: LiveCallRecord }): void;
   log(line: string): void;
   now?(): number;
@@ -102,6 +104,9 @@ interface Call {
   socket: LiveSocket | null;
   attached: boolean;
   transcript: LiveTranscript;
+  keptTranscript?: KeptCallTranscript;
+  transcriptIncomplete?: true;
+  voiceSpeed: number;
   heardThroughMs: number;
   lastDecision: { throughMs: number; copy: string } | null;
   eventCounter: number;
@@ -118,7 +123,7 @@ interface Call {
   question: OpenCard | null;
   waitingCards: Message[];
   announced: Set<string>;
-  pendingCall: Set<string>;
+  pendingCall: Map<string, boolean>;
   claimNextTerminal: boolean;
   queuedIds: Set<string>;
   typedTexts: Map<string, string>;
@@ -156,7 +161,7 @@ export class LiveCallController {
     return this.call && this.call.state.status !== "ended" ? { ...this.call.state } : null;
   }
 
-  async start(input: { auth: RequestAuth; device?: string; botId: string; botName: string; threadId: string; client: LiveClient; sdp: string }): Promise<{ call: LiveCallState; sdp: string }> {
+  async start(input: { auth: RequestAuth; device?: string; botId: string; botName: string; threadId: string; client: LiveClient; sdp: string; keepTranscript?: boolean }): Promise<{ call: LiveCallState; sdp: string }> {
     const settings = this.deps.settings();
     // First: someone refused here is not told about a running call, or sent to set Azure up.
     if (settings.provider === "azure" || settings.endpoint?.provider === "azure") {
@@ -173,11 +178,22 @@ export class LiveCallController {
     if (settings.setupProblem || !key || !endpoint) throw new LiveSessionError(settings.setupProblem || LIVE_NEEDS_KEY, 409);
     const voice = liveVoice(settings.voice);
     const call = this.newCall(input, key, endpoint, voice);
+    call.voiceSpeed = livePlaybackSpeed(settings.voiceSpeed);
+    const savePage = this.deps.recordTranscriptPage;
+    if (input.keepTranscript && savePage) {
+      call.keptTranscript = new KeptCallTranscript((page) => {
+        try { savePage(call.state.botId, call.state.threadId, call.state.callId, page); }
+        catch {
+          call.transcriptIncomplete = true;
+          this.recordError(call, "record");
+        }
+      });
+    }
     // Taken before the first await: a second start in the same tick is refused.
     this.call = call;
     let session: { sessionId: string; sdp: string };
     try {
-      session = await this.deps.createSession({ key, endpoint, sdp: input.sdp, botId: input.botId, threadId: input.threadId, voice, voiceLanguage: settings.voiceLanguage });
+      session = await this.deps.createSession({ key, endpoint, sdp: input.sdp, botId: input.botId, threadId: input.threadId, voice, voiceLanguage: settings.voiceLanguage, ...(call.voiceSpeed !== 1 ? { voiceSpeed: call.voiceSpeed } : {}) });
     } catch (error) {
       if (this.call === call) this.call = null;
       this.deps.log(`[live] call failed bot=${input.botId} client=${input.client} status=${error instanceof LiveSessionError ? error.status : "error"}`);
@@ -207,6 +223,13 @@ export class LiveCallController {
       throw error;
     }
     return { call: { ...call.state }, sdp: session.sdp };
+  }
+
+  updateSpeechPace(speed?: number): void {
+    const call = this.call;
+    const rate = livePlaybackSpeed(speed);
+    if (!call || call.state.status !== "live" || call.voiceSpeed === rate) return;
+    if (this.append(call, "instructions", liveSpeechPace(rate), null)) call.voiceSpeed = rate;
   }
 
   async end(callId: string): Promise<LiveCallState | null> {
@@ -254,6 +277,7 @@ export class LiveCallController {
       heardThroughMs: 0,
       lastDecision: null,
       eventCounter: 0,
+      voiceSpeed: 1,
       activeDelegation: null,
       lastProgressAt: 0,
       lastActivityAt: this.now(),
@@ -267,7 +291,7 @@ export class LiveCallController {
       question: null,
       waitingCards: [],
       announced: new Set(),
-      pendingCall: new Set(),
+      pendingCall: new Map(),
       claimNextTerminal: false,
       queuedIds: new Set(),
       typedTexts: new Map(),
@@ -302,6 +326,7 @@ export class LiveCallController {
       this.clear(call, attachTimer);
       if (call.state.status === "connecting") {
         call.state.status = "live";
+        this.updateSpeechPace(this.deps.settings().voiceSpeed);
         this.emit(call);
       }
     };
@@ -390,6 +415,7 @@ export class LiveCallController {
 
   private writeRecord(call: Call, reason: LiveEndReason): void {
     if (!call.attached || !this.deps.recordCall) return;
+    call.keptTranscript?.flush();
     const endedAt = this.now();
     const record: LiveCallRecord = {
       callId: call.state.callId,
@@ -399,6 +425,8 @@ export class LiveCallController {
       endedAt,
       seconds: Math.max(0, Math.round(call.stats.seconds ?? (endedAt - call.state.startedAt) / 1000)),
       endReason: reason,
+      ...(call.keptTranscript ? { transcriptKept: true } : {}),
+      ...(call.transcriptIncomplete ? { transcriptIncomplete: true } : {}),
     };
     try {
       this.deps.recordCall({ threadId: call.state.threadId, botName: call.botName, record });
@@ -443,12 +471,14 @@ export class LiveCallController {
         }
         return;
       case "session.input_transcript.delta":
+        if (call.attached && (call.state.status === "live" || call.pendingEnd === "hung-up")) call.keptTranscript?.add("user", event.delta);
         call.transcript.addInput(String(event.delta ?? ""), Number(event.start_ms), Number(event.end_ms));
         call.heardThroughMs = Math.max(call.heardThroughMs, Number(event.end_ms) || 0);
         this.touch(call);
         if (call.approval && !call.approval.submitted) this.scheduleConsentCheck(call);
         return;
       case "session.output_transcript.delta":
+        if (call.attached && (call.state.status === "live" || call.pendingEnd === "hung-up")) call.keptTranscript?.add("bot", event.delta);
         call.transcript.addOutput(Number(event.start_ms), Number(event.end_ms));
         this.touch(call);
         return;
@@ -530,9 +560,9 @@ export class LiveCallController {
       const result = await this.deps.send({ auth: call.auth, botId: call.state.botId, threadId: call.state.threadId, text: said, callId: call.state.callId });
       if (result.kind === "queued") call.queuedIds.add(result.queueId);
       else if (result.kind === "steered") {
-        call.pendingCall.add(result.messageId);
+        call.pendingCall.set(result.messageId, wantsReplyInChat(said));
         call.claimNextTerminal = true;
-      } else call.pendingCall.add(result.messageId);
+      } else call.pendingCall.set(result.messageId, wantsReplyInChat(said));
     } catch (error) {
       if (error instanceof LiveCallSignedOutError) {
         this.endSignedOut(call, id);
@@ -541,7 +571,7 @@ export class LiveCallController {
       const detail = error instanceof Error ? error.message.trim().slice(0, 200) : "";
       this.recordError(call, "send-failed");
       if (call.goodbye) return;
-      this.append(call, "commentary", `The request could not be sent to ${call.botName}${detail ? `: ${detail}` : "."}`, id);
+      this.append(call, "commentary", `I couldn’t start that request${detail ? `: ${detail}` : "."}`, id);
     }
   }
 
@@ -627,7 +657,7 @@ export class LiveCallController {
       if (type !== "message" || message.kind !== "text") return;
       if (message.via === "call") {
         if (message.queueId) call.queuedIds.delete(message.queueId);
-        call.pendingCall.add(message.id);
+        call.pendingCall.set(message.id, wantsReplyInChat(message.text ?? ""));
       } else if (this.typedByCaller(call, message)) {
         call.typedTexts.set(message.id, message.text ?? "");
       }
@@ -695,9 +725,14 @@ export class LiveCallController {
       return;
     }
     const lead = !forCall && typed !== undefined ? [LIVE_COPY.typedAnswerLead(typed)] : [];
-    const utterances = this.deps.speakable(message.text ?? "");
+    const writtenOnly = forCall
+      ? ((request === undefined || call.claimNextTerminal) ? [...call.pendingCall.values()].some(Boolean) : batch.some((id) => call.pendingCall.get(id)))
+      : wantsReplyInChat(typed ?? "");
+    const utterances = writtenOnly && message.text?.trim()
+      ? ["My reply is in the chat."]
+      : this.deps.speakable(message.text ?? "");
     if (!utterances.length) return;
-    const chunks = commentaryChunks([...lead, ...utterances]);
+    const chunks = commentaryChunks(writtenOnly ? utterances : [...lead, ...utterances]);
     if (!chunks.length) return;
     call.spokenAnswers.add(message.id);
     settle();

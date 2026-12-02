@@ -2,6 +2,7 @@ import type { ServerText } from "../shared/server-text.ts";
 import { noticeFailure } from "./chat-notices.ts";
 import type { GroupGoalRunStatus } from "../shared/group-goal-run.ts";
 import type { GroupDefaultResponder } from "./store.ts";
+import { isContextOverflow } from "./drivers/retry.ts";
 
 // Odd so the final bounded turn always falls to the coordinator for the completion decision.
 export const GROUP_GOAL_MAX_TURNS = 13;
@@ -204,9 +205,13 @@ export interface GoalRunDeps<Bot extends GoalRunMember> {
 // spend_capped is deliberately absent: a cap refusal is deterministic.
 const TRANSIENT_STEP: ReadonlySet<GoalStepOutcome | undefined> = new Set(["provider_failed", "dispatch_failed", "stalled", "timed_out"]);
 
+function contextOverflow(result: GoalStepResult): boolean {
+  return result.outcome === "provider_failed" && isContextOverflow(result.stopReason ?? "");
+}
+
 async function stepOnceRetried<Bot extends GoalRunMember>(deps: GoalRunDeps<Bot>, bot: Bot, coordinator: boolean, instructions: string): Promise<GoalStepResult> {
   const first = await deps.step(bot, coordinator, instructions);
-  if (!TRANSIENT_STEP.has(first.outcome) || deps.cancelled()) return first;
+  if (contextOverflow(first) || !TRANSIENT_STEP.has(first.outcome) || deps.cancelled()) return first;
   const why = { provider_failed: "chat.notice.part.providerFailed", dispatch_failed: "chat.notice.part.dispatchFailed", stalled: "chat.notice.part.goalStalled", timed_out: "chat.notice.part.goalTimedOut" }[first.outcome as "provider_failed" | "dispatch_failed" | "stalled" | "timed_out"];
   const retry = noticeFailure("chat.notice.goalRetry", { name: bot.name, why });
   deps.progress(retry.message, retry.text);
@@ -240,6 +245,11 @@ export async function runGoalRun<Bot extends GoalRunMember>(deps: GoalRunDeps<Bo
       solo: deps.solo,
     }));
     if (deps.cancelled()) return;
+    if (contextOverflow(coordinatorResult)) {
+      const notice = noticeFailure("chat.notice.contextOverflow");
+      deps.finish("blocked", notice.message, notice.text);
+      return;
+    }
     if (coordinatorResult.outcome === "unavailable") {
       deps.finish("blocked", `${coordinator.name} is not available.`);
       return;
@@ -310,6 +320,11 @@ export async function runGoalRun<Bot extends GoalRunMember>(deps: GoalRunDeps<Bo
       maxTurns: run.maxTurns,
     }));
     if (deps.cancelled()) return;
+    if (contextOverflow(workerResult)) {
+      const notice = noticeFailure("chat.notice.contextOverflow");
+      deps.finish("blocked", notice.message, notice.text);
+      return;
+    }
     if (workerResult.outcome === "unavailable") {
       deps.finish("blocked", `${workerBot.name} is not available.`);
       return;

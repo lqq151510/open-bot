@@ -158,6 +158,9 @@ export function createTeamMoveIn(deps: TeamMoveInDeps) {
         const elsewhere = deps.routines()?.listRoutines().find((held) => held.id === routine[1] && held.botId !== bot);
         if (elsewhere) return refused;
         const own = body.record;
+        if (own.pageWatch !== undefined && !(typeof own.sourceThreadId === "string" && deps.store.botByThread(own.sourceThreadId)?.id === bot && deps.starters.get(own.sourceThreadId) === move.person)) {
+          return "The page watch needs its owner's conversation to move with it.";
+        }
         // A routine reports into a conversation of the mover's that came with it, never into the team's main chat.
         const reports = typeof own.resultsThreadId === "string" && deps.store.botByThread(own.resultsThreadId)?.id === bot && deps.starters.get(own.resultsThreadId) === move.person;
         return !reports && move.threadId ? { ...body, record: { ...own, resultsThreadId: move.threadId } } : body;
@@ -250,7 +253,7 @@ export function createTeamMoveIn(deps: TeamMoveInDeps) {
       for (const key of parsed.data.on) {
         const id = /^routine:([\w-]{1,128})$/u.exec(key)?.[1];
         const routine = id ? routines?.listRoutines().find((held) => held.id === id && held.botId === bot) : undefined;
-        if (!routine || routine.enabled) continue;
+        if (!routine || routine.enabled || routine.pageWatch) continue;
         if (routines!.update(routine.id, { enabled: true })) switched++;
       }
       moves[bot] = { ...live.move, state: "done", doneAt: now() };

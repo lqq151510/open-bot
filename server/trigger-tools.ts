@@ -3,9 +3,11 @@
 import { z } from "zod";
 
 import type { AppTrigger } from "../shared/app-triggers.ts";
+import { isRoutineCheckPause } from "../shared/routine-check-pause.ts";
 import { appWhenText } from "./app-trigger-requests.ts";
 import { canManage, type RosterMember } from "./peer-roster.ts";
 import { redactSecretsInText } from "./redact.ts";
+import { routineLine } from "./routine-lines.ts";
 import type { Routine, RoutineRun } from "./routines.ts";
 import type { WebhookTrigger } from "./webhooks.ts";
 
@@ -57,9 +59,11 @@ function agentSchedule(schedule: Routine["schedule"]) {
 }
 
 export function agentRoutine(routine: Routine, latestRun?: RoutineRun) {
+  const trouble = !routine.enabled && isRoutineCheckPause(routine.checkTroubleCode)
+    ? routineLine(routine.checkTroubleCode) : routine.checkTrouble && redactSecretsInText(routine.checkTrouble);
   return {
     id: routine.id,
-    kind: "schedule" as const,
+    kind: routine.pageWatch ? "page_watch" as const : "schedule" as const,
     name: redactSecretsInText(routine.name),
     ...instructionsOf(routine.prompt),
     continuity: routine.continuity === true,
@@ -73,6 +77,8 @@ export function agentRoutine(routine: Routine, latestRun?: RoutineRun) {
     durationMinutes: routine.durationMinutes,
     ...(routine.timeoutMinutes === undefined ? {} : { timeoutMinutes: routine.timeoutMinutes }),
     schedule: agentSchedule(routine.schedule),
+    ...(routine.checks?.length ? { checks: routine.checks, ...(trouble ? { checkTrouble: trouble } : {}) } : {}),
+    ...(routine.pageWatch ? { watching: routine.pageWatch.sources.map((source) => ({ url: redactSecretsInText(source.url), paused: source.pausedAt !== undefined })) } : {}),
     nextRunAt: timestamp(routine.nextRunAt),
     latestRun: latestRun ? agentRun(latestRun) : null,
   };
@@ -114,7 +120,7 @@ export function agentAppTrigger(trigger: AppTrigger, latestRun?: RoutineRun) {
     runOn: trigger.runOn,
     eventsReceived: trigger.received,
     lastEventAt: timestamp(trigger.lastEventAt),
-    ...(trigger.lastEventAt ? {} : { waiting: trigger.delivery === "poll" ? "Waiting for the first event; it checks every 15 minutes." : "Waiting for the first event." }),
+    ...(trigger.lastEventAt ? {} : { waiting: "Waiting for the first event." }),
     ...(skipped ? { skippedToday: skipped } : {}),
     ...(problem ? { problem } : {}),
     latestRun: latestRun ? agentRun(latestRun) : null,
@@ -154,7 +160,7 @@ export function listTriggers(input: {
     const webhook = webhooks.find((candidate) => candidate.id === input.triggerId);
     const app = apps.find((candidate) => candidate.id === input.triggerId);
     if (!routine && !webhook && !app) return { ...header, error: "No trigger with that id belongs to this bot. Call trigger_info without trigger_id to see its ids." };
-    const fires = input.runs.filter((run) => run.routineId === input.triggerId).slice(0, FIRES_SHOWN).map(agentRun);
+    const fires = input.runs.filter((run) => run.botId === input.botId && run.routineId === input.triggerId).slice(0, FIRES_SHOWN).map(agentRun);
     const shown = routine ? agentRoutine(routine, latest.get(routine.id)) : webhook ? agentWebhook(webhook, latest.get(webhook.id)) : agentAppTrigger(app!, latest.get(app!.id));
     return { ...header, trigger: { ...shown, recentFires: fires } };
   }
@@ -173,6 +179,7 @@ const triggerRequestSchema = z.union([
   z.object({ ...source, action: z.literal("create"), kind: z.literal("schedule"), routine: z.unknown() }).strict(),
   z.object({ ...source, action: z.literal("create"), kind: z.literal("webhook"), webhook: z.unknown() }).strict(),
   z.object({ ...source, action: z.literal("create"), kind: z.literal("app"), trigger: z.unknown() }).strict(),
+  z.object({ ...source, action: z.literal("create"), kind: z.literal("page_watch"), watch: z.object({ name: z.string().trim().min(1).max(80), instructions: z.string().trim().min(1).max(20_000), urls: z.array(z.string()).min(1).max(3), cooldownMinutes: z.number().optional() }).strict() }).strict(),
   z.object({ ...source, action: z.literal("update"), triggerId: z.string().min(1).max(200), changes: z.record(z.string(), z.unknown()) }).strict(),
   z.object({ ...source, action: z.enum(["pause", "resume", "run_now", "delete"]), triggerId: z.string().min(1).max(200) }).strict(),
 ]);
@@ -184,7 +191,8 @@ export type ParsedTriggerRequest =
   | { ok: false; error: string }
   | { ok: true; kind: "schedule"; forBotId: unknown; proposal: { action: string; routine?: unknown; routineId?: string; changes?: unknown } }
   | { ok: true; kind: "webhook"; forBotId: unknown; operation: { action: string; webhook?: unknown; webhookId?: string; changes?: unknown } }
-  | { ok: true; kind: "app"; forBotId: unknown; operation: { action: string; trigger?: unknown; triggerId?: string; changes?: unknown } };
+  | { ok: true; kind: "app"; forBotId: unknown; operation: { action: string; trigger?: unknown; triggerId?: string; changes?: unknown } }
+  | { ok: true; kind: "page_watch"; forBotId: unknown; watch: { name: string; instructions: string; urls: string[]; cooldownMinutes?: number } };
 
 /** A create names its kind; a change finds it from the trigger id (routine, webhook and app-event ids never collide). */
 export function parseTriggerRequest(body: unknown, kindOf: (id: string) => "schedule" | "app" | "webhook"): ParsedTriggerRequest {
@@ -192,6 +200,7 @@ export function parseTriggerRequest(body: unknown, kindOf: (id: string) => "sche
   if (!parsed.success) return { ok: false, error: "invalid trigger request" };
   const request = parsed.data;
   if (request.action === "create") {
+    if (request.kind === "page_watch") return { ok: true, kind: "page_watch", forBotId: request.forBotId, watch: request.watch };
     if (request.kind === "app") return { ok: true, kind: "app", forBotId: request.forBotId, operation: { action: "create", trigger: request.trigger } };
     return request.kind === "schedule"
       ? { ok: true, kind: "schedule", forBotId: request.forBotId, proposal: { action: "create", routine: request.routine } }

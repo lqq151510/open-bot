@@ -7,14 +7,15 @@ import { activeLocale, intlLocale, t } from "@/lib/i18n";
 import type { LocaleKey } from "@/locales";
 import { readCachedInventory } from "@/lib/connected-apps-cache";
 import { connectorStatusMemory, preloadConnectedApps, rememberConnectorStatus } from "@/lib/connected-apps";
-import { reserveConnectionPage, reusableConnectionUrl, type PendingAuthorization } from "@/lib/connector-oauth";
+import { reserveConnectionPage, reusableConnectionUrl } from "@/lib/connector-oauth";
 import { mcpSignInLink } from "@/lib/mcp-sign-in";
-import { pollConnector } from "@/lib/connector-poll";
+import { pollConnector, unsettledAuthorizations, watchConnectorAccount, type ConnectorAuthorization } from "@/lib/connector-poll";
 import { connectorConnect } from "@/lib/product-events";
 import { managedConnectorUnavailableReason } from "../../shared/connector-availability";
 import { connectorServiceAccess, isConnectorToolGrantShape } from "@/lib/connector-grants";
 import {
   accountAliasTaken,
+  disconnectAccountConfirmation, missingProductPermission,
   accountToReconnect,
   connectedInventoryCopy,
   connectorActionLabel,
@@ -30,7 +31,7 @@ import {
 } from "@/lib/connector-status";
 import { BotAvatar } from "./Avatar";
 import { SidebarPopoverMenu } from "./SidebarPopoverMenu";
-import { appCategoryLabel, CATEGORY_SECTION_SIZE, catalogSections, connectorDescription, inCategory, rankCategories } from "@/lib/app-catalog";
+import { appCategoryLabel, CATEGORY_SECTION_SIZE, catalogSections, connectorDescription, inCategory, rankCategories, type CatalogPagination } from "@/lib/app-catalog";
 import { McpServersPanel } from "./McpServersPanel";
 import { McpAppSummary } from "./McpAppSummary";
 import { LocalAppDirectory } from "./LocalAppDirectory";
@@ -50,13 +51,7 @@ export { ServiceIcon, type ToolkitCard } from "./ServiceIcon";
 
 export { preloadConnectedApps, type ConnectorInventory } from "@/lib/connected-apps";
 
-export function disconnectAccountConfirmation(
-  service: string,
-  account: { id: string; alias?: string },
-) {
-  const identity = account.alias ? `“${account.alias}” (${account.id})` : `“${account.id}”`;
-  return t("connectors.disconnectConfirm", { identity, service });
-}
+export { disconnectAccountConfirmation } from "@/lib/connector-status";
 
 export function botsMissingConnectedApps(bots: Bot[], instances: InstanceInfo[]): Bot[] {
   return bots.filter((bot) =>
@@ -88,12 +83,7 @@ export function hostedShown(app: HostedApp, search: string, filter: AppsFilter, 
   return matches && (filter === "all" || (filter === "connected" && connected?.[app.id] !== false));
 }
 
-export interface CatalogPagination {
-  items: number;
-  totalItems?: number;
-  stalled: boolean;
-  reason?: string;
-}
+export type { CatalogPagination } from "@/lib/app-catalog";
 
 export type AppsFilter = "all" | "connected" | "mcp";
 
@@ -127,7 +117,8 @@ export function PluginsPanel() {
   const [stale, setStale] = useState(
     connectorStatusMemory()?.authoritative === false,
   );
-  const [pendingUrls, setPendingUrls] = useState<Record<string, PendingAuthorization>>({});
+  const authorizations = useRef<Record<string, ConnectorAuthorization>>({});
+  const [pendingUrls, setPendingUrls] = useState(authorizations.current);
   const [aliasSlug, setAliasSlug] = useState<string | null>(null);
   const [aliasDraft, setAliasDraft] = useState("");
   const [busySlug, setBusySlug] = useState<string | null>(null);
@@ -147,6 +138,8 @@ export function PluginsPanel() {
   const [postizConnected, setPostizConnected] = useState<boolean | null>(null);
   const [emailConnected, setEmailConnected] = useState<boolean | null>(null);
   const [detailSlug, setDetailSlug] = useState<string | null>(null);
+  const [catalogFailure, setCatalogFailure] = useState<"unavailable" | "forbidden" | null>(null);
+  const [catalogAttempt, setCatalogAttempt] = useState(0);
   const calendarBridge = remoteClient ? undefined : window.ogb?.localCalendar;
   const detailSlugRef = useRef(detailSlug);
   detailSlugRef.current = detailSlug;
@@ -170,9 +163,9 @@ export function PluginsPanel() {
 
   /** A connection that finished or failed since a request no newer than this one no longer needs its sign-in page. */
   const forgetSettledUrls = (services: Record<string, ConnectorStatus>, requestGenerations: ReadonlyMap<string, number>) => {
-    const settled = Object.entries(services).filter(([slug, state]) => (statusGenerations.current.get(slug) ?? 0) === (requestGenerations.get(slug) ?? 0)
-      && ((state.connected && !state.pending) || /^(expired|failed)$/i.test(state.status ?? ""))).map(([slug]) => slug);
-    if (settled.length) setPendingUrls((current) => settled.some((slug) => current[slug]) ? Object.fromEntries(Object.entries(current).filter(([slug]) => !settled.includes(slug))) : current);
+    const pending = unsettledAuthorizations(authorizations.current, services, slug =>
+      (statusGenerations.current.get(slug) ?? 0) === (requestGenerations.get(slug) ?? 0));
+    if (pending !== authorizations.current) setPendingUrls(authorizations.current = pending);
   };
   const refreshStatus = useCallback((slugs: string[]): Promise<Record<string, ConnectorStatus>> => {
     if (!slugs.length) return Promise.resolve({});
@@ -251,9 +244,10 @@ export function PluginsPanel() {
     rememberConnectorStatus(status, !stale);
   }, [inventoryPhase, stale, status]);
 
+  useEffect(() => { void loadConnectionInventory(); }, [loadConnectionInventory]);
+
   useEffect(() => {
     let alive = true;
-    void loadConnectionInventory();
     api("/api/connectors/catalog")
       .then((r) => {
         if (!alive) return;
@@ -267,12 +261,17 @@ export function PluginsPanel() {
       .catch((e) => {
         if (!alive) return;
         setCards((current) => current ?? []);
-        setError(lacksAdminScope(e) ? { key: "connectors.adminOnly" } : e.message);
+        setCatalogFailure(lacksAdminScope(e) ? "forbidden" : "unavailable");
       });
-    return () => {
-      alive = false;
-    };
-  }, [loadConnectionInventory]);
+    return () => { alive = false; };
+  }, [catalogAttempt]);
+
+  const retryCatalog = () => {
+    setCatalogFailure(null);
+    setCards(null);
+    if (inventoryPhase === "error") void loadConnectionInventory(true);
+    setCatalogAttempt((attempt) => attempt + 1);
+  };
 
   useEffect(() => {
     const returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -335,11 +334,11 @@ export function PluginsPanel() {
     }
   };
 
-  const startPolling = (slug: string, before: ConnectorStatus | undefined) => {
+  const startPolling = (slug: string, observe: ConnectorAuthorization["observe"]) => {
     polls.current.get(slug)?.();
-    const stop = pollConnector(before, () => refreshStatus([slug]).then((services) => services[slug]), (result) => {
+    const stop = pollConnector(observe, () => refreshStatus([slug]).then((services) => services[slug]), (result) => {
       if (polls.current.get(slug) === stop) polls.current.delete(slug);
-      connectorConnect(slug, result);
+      connectorConnect(slug, result === "missing_product_permission" ? "failed" : result);
     });
     polls.current.set(slug, stop);
   };
@@ -353,14 +352,18 @@ export function PluginsPanel() {
     setError(null);
     try {
       const createdAt = Date.now();
-      if (replacing) await api(`/api/connectors/${slug}/accounts/${encodeURIComponent(replacing.id)}`, { method: "DELETE" });
+      const repair = replacing && missingProductPermission(replacing.status);
+      if (replacing && !repair) await api(`/api/connectors/${slug}/accounts/${encodeURIComponent(replacing.id)}`, { method: "DELETE" });
       const request: RequestInit = { method: "POST" };
-      if (alias) request.body = JSON.stringify({ alias });
+      if (repair) request.body = JSON.stringify({ reconnectAccountId: replacing.id });
+      else if (alias) request.body = JSON.stringify({ alias });
       const result = await api(`/api/connectors/${slug}/authorize`, request);
       if (opening.current !== launch) return;
       const url = mcpSignInLink(typeof result.url === "string" ? result.url : null);
       if (!url) throw new Error(t("connectors.invalidAuthorizationUrl"));
-      setPendingUrls((current) => ({ ...current, [slug]: { url, createdAt } }));
+      const accountId = typeof result.accountId === "string" && result.accountId ? result.accountId : undefined;
+      const observe = watchConnectorAccount(status[slug], accountId);
+      setPendingUrls(authorizations.current = { ...authorizations.current, [slug]: { url, createdAt, observe } });
       setStatus((current) => ({
         ...current,
         [slug]: {
@@ -372,7 +375,7 @@ export function PluginsPanel() {
       }));
       setAliasSlug(null);
       setAliasDraft("");
-      startPolling(slug, status[slug]);
+      startPolling(slug, observe);
       if (!await launch.open(url) && opening.current === launch) {
         setError({ key: "connectors.popupBlockedContinue" });
       }
@@ -609,6 +612,12 @@ export function PluginsPanel() {
         </header>
 
         <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-7 sm:px-7">
+          {catalogFailure && filter !== "mcp" && <div role="alert" className="mb-3 flex items-center justify-between gap-3 rounded-xl bg-control/50 px-4 py-3 text-[13px] text-ink-secondary">
+            <span>{t(catalogFailure === "forbidden" ? "connectors.adminOnly" : "connectors.catalogUnavailable")}</span>
+            {catalogFailure === "unavailable" && <button type="button" onClick={retryCatalog} className={cn(pill, "bg-raised text-ink hover:bg-raised-hover")}>
+              {t("connectors.card.tryAgain")}
+            </button>}
+          </div>}
           {showLocalBrief && <LocalBriefingCard bridge={calendarBridge} />}
           {stale && (
             <div className="mb-3 flex items-start gap-2 rounded-xl bg-warning/10 px-3 py-2 text-[13px] text-warning">
@@ -620,7 +629,7 @@ export function PluginsPanel() {
           )}
           {filter === "all" && category === null && <McpAppSummary search={search} onManage={() => chooseFilter("mcp")} />}
           {filter === "all" && <LocalAppDirectory search={search} externalCategory={category} onCategoryChange={pickCategory} onManage={() => chooseFilter("mcp")} />}
-          {setupNotice && filter !== "mcp" && (
+          {setupNotice && !catalogFailure && cards !== null && filter !== "mcp" && (
             <div
               className={cn(
                 "mb-3 rounded-xl px-4 py-3 text-[13px]",
@@ -678,7 +687,7 @@ export function PluginsPanel() {
               {t("connectors.featuredAfter")}
             </div>
           )}
-          {error && <div role="alert" className="mb-3 rounded-xl bg-danger/10 px-3 py-2 text-[12px] text-danger">{typeof error === "string" ? error : t(error.key)}</div>}
+          {error && !(catalogFailure === "forbidden" && typeof error === "object" && error.key === "connectors.adminOnly") && <div role="alert" className="mb-3 rounded-xl bg-danger/10 px-3 py-2 text-[12px] text-danger">{typeof error === "string" ? error : t(error.key)}</div>}
 
           {filter !== "mcp" && (
             <div data-apps-grid className="@container flex flex-col gap-7 pt-1">
@@ -734,7 +743,7 @@ export function PluginsPanel() {
                         </button>
                       </div>
                     )}
-                    {cards !== null && allShown.length === 0 && !nativeCardsShown && !showLocalBrief && sections.length <= 1 && (
+                    {cards !== null && !catalogFailure && allShown.length === 0 && !nativeCardsShown && !showLocalBrief && sections.length <= 1 && (
                       <div className="flex min-h-40 flex-col items-center justify-center text-center">
                         <div className="text-[14px] font-medium text-ink">
                           {filter === "connected" ? connectedEmptyCopy.title : t("connectors.noAppsFound")}
@@ -781,9 +790,9 @@ export function PluginsPanel() {
   function renderTile(card: ToolkitCard, detail = false) {
     const serviceStatus = status[card.slug];
     const failed = serviceStatus?.status && /^(expired|failed)$/i.test(serviceStatus.status);
-    const pending = serviceStatus?.pending && !failed;
-    const pendingAuthorization = pending && !failed ? pendingUrls[card.slug] : undefined;
+    const pendingAuthorization = pendingUrls[card.slug];
     const authorizationUrl = reusableConnectionUrl(pendingAuthorization);
+    const pending = Boolean(authorizationUrl || serviceStatus?.pending && !failed);
     const accounts = serviceStatus?.accounts ?? [];
     const included = card.noAuth === true
       || (serviceStatus?.connected === true && !accounts.length && !pending && !failed);
@@ -795,11 +804,11 @@ export function PluginsPanel() {
       : managedConnectorUnavailableReason(mode, card.slug) ? t("connectors.selfHostOnlyReason") : null;
     const usedBy = connected || included ? botsUsingService(state.bots, state.instances, card.slug) : [];
     const description = unavailableReason ?? (
-      pending
+      missingProductPermission(serviceStatus?.status) && !accounts.length ? t("connectors.missingProductPermission", { service: card.label }) : pending
         ? authorizationUrl
           ? t("connectors.finishSetup")
           : t("connectors.finishSetupOrDisconnect")
-        : reconnect
+        : reconnect && !missingProductPermission(reconnect.status)
           ? t("connectors.signedOut")
           : failed && !accounts.length
             ? t("connectors.authExpired")
@@ -899,13 +908,14 @@ export function PluginsPanel() {
             <div className="mt-1.5 space-y-0.5">
               {accounts.map((account) => {
                 const active = /^active$/i.test(account.status);
+                const permissionNote = missingProductPermission(account.status) ? t("connectors.missingProductPermission", { service: card.label }) : null;
                 const reconnectable = needsReconnect(account) && account.id !== reconnect?.id;
                 return (
                   <div key={account.id} className="flex min-w-0 items-center gap-2 text-[12px] leading-5">
                     {active ? <Check size={12} className="shrink-0 text-success" /> : <span className="size-3 shrink-0" />}
-                    <span className="min-w-0 truncate text-ink" title={`${account.alias ? `${account.id} · ` : ""}${account.status.toLowerCase()}`}>
+                    <span className={cn("min-w-0 text-ink", !permissionNote && "truncate")} title={`${account.alias ? `${account.id} · ` : ""}${permissionNote ?? account.status.toLowerCase()}`}>
                       {account.alias || account.id}
-                      <span className="text-ink-secondary"> · {account.status.toLowerCase()}</span>
+                      <span role={permissionNote ? "status" : undefined} className="text-ink-secondary"> · {permissionNote ?? account.status.toLowerCase()}</span>
                     </span>
                     {reconnectable && (
                       <button

@@ -249,16 +249,15 @@ export function createComputerSharing({ file, fetch: fetchImpl, environments, lo
   const status = new Map();
   const reconnected = new Map();
   /** The Clouds whose device link is open now. */
-  const linked = new Set();
-  const inUse = new Map();
+  const linked = new Map();
   let closed = false;
   let maintainerOff = false;
   let executing = null;
   const changed = () => { if (!closed) try { onChange(summary()); } catch {} };
   const summary = () => {
-    const browsing = [...inUse.keys()].find(id => linked.has(id));
+    const browsing = [...linked].find(([, connection]) => connection.inUse)?.[0];
     const lent = paused ? [] : environments().filter(env => (records[env.id]?.cloud || records[env.id]?.own) && records[env.id]?.enabled === true);
-    const using = lent.filter(env => executing?.env === env.id || (inUse.has(env.id) && linked.has(env.id)));
+    const using = lent.filter(env => executing?.env === env.id || linked.get(env.id)?.inUse);
     return {
       lending: lent.map(env => env.id),
       clouds: (paused ? [...ownClouds(), ...environments().filter(env => records[env.id]?.own && records[env.id].enabled === true)] : lent).map(env => env.name),
@@ -293,13 +292,20 @@ export function createComputerSharing({ file, fetch: fetchImpl, environments, lo
     const viaChrome = target.chrome === true;
     activity.record({ env, action: viaChrome ? "chrome" : "internet", detail: viaChrome ? "" : String(target.host), ok: Boolean(result.socket), ...(result.refused ? { error: String(result.refused) } : {}) });
   };
-  const traffic = id => () => {
-    const was = inUse.get(id);
+  const traffic = (id, connection) => () => {
+    if (linked.get(id) !== connection) return;
+    const was = connection.inUse;
     clearTimeout(was);
-    const timer = setTimeout(() => { if (inUse.get(id) === timer) { inUse.delete(id); changed(); } }, IN_USE_MS);
-    timer.unref?.();
-    inUse.set(id, timer);
+    connection.inUse = setTimeout(() => { connection.inUse = null; changed(); }, IN_USE_MS);
+    connection.inUse.unref?.();
     if (!was) changed();
+  };
+  const unlink = (id, connection = linked.get(id)) => {
+    if (connection === undefined) return;
+    clearTimeout(connection.inUse);
+    if (linked.get(id) !== connection) return;
+    linked.delete(id);
+    changed();
   };
   // A remote workspace's capability is not authority here: recheck the local gate (maintainer grants only).
   const requireEnabled = async () => {
@@ -430,13 +436,14 @@ export function createComputerSharing({ file, fetch: fetchImpl, environments, lo
       let opened = false;
       const signIn = await Promise.resolve().then(() => linkHeaders(env)).catch(() => ({}));
       if (signal.aborted) return;
+      const connection = { inUse: null };
       const ended = await runDeviceLink({
-        url: linkUrl(env.origin, linkPath(grant.id)), signal, WebSocket: linkSocket, egress, traffic: traffic(env.id), onStream: browsed(env), chrome, onInternetGate,
+        url: linkUrl(env.origin, linkPath(grant.id)), signal, WebSocket: linkSocket, egress, traffic: traffic(env.id, connection), onStream: browsed(env), chrome, onInternetGate,
         lends: () => ({ internet: canOpenInternet(), chrome: grant.chrome === true && supportsChrome.has(env.id) }),
         headers: { ...signIn, origin: env.origin, ...BACKGROUND_HEADERS, "x-omb-computer-secret": grant.secret },
-        onOpen: () => { opened = true; failures = 0; linked.add(env.id); changed(); },
+        onOpen: () => { opened = true; failures = 0; linked.set(env.id, connection); changed(); },
       });
-      linked.delete(env.id); changed();
+      unlink(env.id, connection);
       if (signal.aborted) return;
       if (ended.code === LINK_ASLEEP) { if (sleepsHere(env)) sleepGate(env).hold(); continue; }
       if (!opened) failures++;
@@ -448,6 +455,7 @@ export function createComputerSharing({ file, fetch: fetchImpl, environments, lo
     const live = running.get(id);
     if (live) { live.abort.abort(); live.cua?.close(); live.mcp?.close(); running.delete(id); }
     status.set(id, { connected: false });
+    unlink(id);
   };
   const run = (env, grant) => {
     stop(env.id);

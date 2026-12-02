@@ -291,6 +291,9 @@ export class AppTriggerManager {
         await this.bind(trigger);
         if (!trigger.enabled) await this.applyEnabled(trigger.remote.triggerId);
       } catch (error) {
+        if (trigger.app === GMAIL_APP && trigger.enabled && error instanceof BrokerError && error.status === 403) {
+          throw new AppTriggerError("This Gmail connection could not be used to watch for new messages. Ask the person to connect Gmail with permission to read mail, then try again. Offer a scheduled Gmail check only if a mail-reading tool can already read the same account.", 409);
+        }
         // Composio refused this config: nothing to save. Anything else is retried by reconciliation.
         if (error instanceof BrokerError && !error.transient && error.status !== 403) throw new AppTriggerError(error.message, 400);
         this.markRemoteFailure(trigger, error);

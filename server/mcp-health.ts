@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 
+import { isMcpStartupIssue, type McpStartupIssue } from "../shared/mcp-startup.ts";
 import { writeFileAtomic } from "./atomic.ts";
 import type { McpServerSpec, StdioMcpSpec } from "./contracts.ts";
 
@@ -16,7 +17,8 @@ const CHECKS_AT_ONCE = 2;
 /** The check of a server that is no bot's own. */
 const EVERY_BOT = "*";
 
-export interface McpStartCheck { ok: boolean; at: number; error?: string }
+export interface McpStartCheck { ok: boolean; at: number; error?: string; startupIssue?: McpStartupIssue }
+type McpStartResult = { ok: true } | { ok: false; error: string; startupIssue?: McpStartupIssue };
 interface ServerHealth { key: string; checks: Record<string, McpStartCheck>; told?: string }
 type Bot = { id: string; name: string };
 type CommandServer = StdioMcpSpec & { bot?: string };
@@ -28,10 +30,11 @@ export interface McpHealthDeps {
   /** The bots whose turns start `name`. */
   users(name: string): Bot[];
   /** Starts the server as `botId`'s AI would and lists its tools. */
-  start(name: string, server: StdioMcpSpec, botId: string): Promise<{ ok: true } | { ok: false; error: string }>;
+  start(name: string, server: StdioMcpSpec, botId: string): Promise<McpStartResult>;
   /** Says it to the person, once. */
   tell(text: string, about: Bot): void;
   now?(): number;
+  healthChanged?(): void;
 }
 
 /** The server's identity for its checks: what runs, and the files its command line names, so a fix shows. */
@@ -51,12 +54,20 @@ export function offNotice(name: string, owner: Bot | null): string {
   return `${owner ? `${owner.name}'s ${toolLabel(name)} tool` : `The ${toolLabel(name)} tool`} doesn't start, so it's off for now. It comes back on its own once it starts.`;
 }
 
+function ownValue<T>(record: Record<string, T> | undefined, key: string): T | undefined {
+  return record && Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
 export function createMcpHealth(deps: McpHealthDeps) {
   const now = deps.now ?? Date.now;
-  let state: Record<string, ServerHealth> = {};
-  try { state = JSON.parse(readFileSync(deps.file, "utf8")) as Record<string, ServerHealth>; } catch {}
+  const state: Record<string, ServerHealth> = Object.create(null);
+  try {
+    const saved: unknown = JSON.parse(readFileSync(deps.file, "utf8"));
+    if (saved && typeof saved === "object" && !Array.isArray(saved)) Object.assign(state, saved);
+  } catch {}
   const save = () => { try { writeFileAtomic(deps.file, JSON.stringify(state), { mode: 0o600 }); } catch (error) { console.warn("[mcp] could not save server checks:", error); } };
-  const running = new Map<string, Promise<void>>();
+  const running = new Set<Promise<void>>();
+  const latestChecks = new Map<string, { key: string; work: Promise<void> }>();
   const waiting: Array<() => void> = [];
   let active = 0;
   const slot = async <T,>(work: () => Promise<T>): Promise<T> => {
@@ -67,18 +78,36 @@ export function createMcpHealth(deps: McpHealthDeps) {
 
   const standsFor = (server: CommandServer, botId: string) => (server.bot ? botId : EVERY_BOT);
   const checkOf = (name: string, server: CommandServer, botId: string): McpStartCheck | undefined => {
-    const health = state[name];
-    return health && health.key === startKey(server) ? health.checks?.[standsFor(server, botId)] : undefined;
+    const health = ownValue(state, name);
+    return health && health.key === startKey(server) ? ownValue(health.checks, standsFor(server, botId)) : undefined;
   };
   const due = (check: McpStartCheck | undefined) => !check || now() - check.at >= (check.ok ? RECHECK_STARTED_MS : RECHECK_FAILED_MS);
+  const listing = (name: string): { offFor: string[]; startupIssue: McpStartupIssue } | undefined => {
+    const server = ownValue(deps.servers(), name);
+    if (!server) return undefined;
+    const check = checkOf(name, server, server.bot ?? EVERY_BOT);
+    if (check?.ok !== false) return undefined;
+    const offFor = deps.users(name).filter((bot) => !server.bot || bot.id === server.bot).map((bot) => bot.id);
+    if (!offFor.length) return undefined;
+    const startupIssue = isMcpStartupIssue(check.startupIssue) ? check.startupIssue : "unknown";
+    return { offFor, startupIssue };
+  };
+  const announceChange = (name: string, before: McpStartupIssue | undefined) => {
+    if (!deps.healthChanged || before === listing(name)?.startupIssue) return;
+    try { deps.healthChanged(); } catch {}
+  };
 
-  const record = (name: string, server: CommandServer, botId: string, result: { ok: true } | { ok: false; error: string }) => {
-    const key = startKey(server);
-    const health = state[name]?.key === key && state[name]!.checks ? state[name]! : (state[name] = { key, checks: {} });
-    health.checks[standsFor(server, botId)] = result.ok ? { ok: true, at: now() } : { ok: false, at: now(), error: result.error };
+  const record = (name: string, server: CommandServer, botId: string, key: string, result: McpStartResult) => {
+    const before = deps.healthChanged ? listing(name)?.startupIssue : undefined;
+    const previous = ownValue(state, name);
+    const health = previous?.key === key && previous.checks ? previous : (state[name] = { key, checks: {} });
+    const check = result.ok ? { ok: true, at: now() }
+      : { ok: false, at: now(), error: result.error, ...(isMcpStartupIssue(result.startupIssue) ? { startupIssue: result.startupIssue } : {}) };
+    health.checks = { ...health.checks, [standsFor(server, botId)]: check };
     const tell = !result.ok && health.told !== key;
     if (tell) health.told = key;
     save();
+    announceChange(name, before);
     if (!tell) return;
     const about = deps.users(name).find((bot) => bot.id === botId) ?? deps.users(name)[0];
     if (about) deps.tell(offNotice(name, server.bot ? about : null), about);
@@ -86,18 +115,29 @@ export function createMcpHealth(deps: McpHealthDeps) {
 
   const check = (name: string, server: CommandServer, botId: string): Promise<void> => {
     const id = `${name}\u0000${standsFor(server, botId)}`;
-    const pending = running.get(id);
-    if (pending) return pending;
-    const work = slot(() => deps.start(name, server, botId))
-      .catch((error: unknown) => ({ ok: false as const, error: error instanceof Error ? error.message : String(error) }))
-      .then((result) => record(name, server, botId, result))
-      .finally(() => running.delete(id));
-    running.set(id, work);
+    const key = startKey(server);
+    const pending = latestChecks.get(id);
+    if (pending?.key === key) return pending.work;
+    const isCurrent = () => {
+      if (latestChecks.get(id)?.work !== work) return false;
+      const current = ownValue(deps.servers(), name);
+      return current && current.bot === server.bot && startKey(current) === key;
+    };
+    const work: Promise<void> = Promise.resolve()
+      .then(() => slot(async () => isCurrent() ? deps.start(name, server, botId) : undefined))
+      .catch(() => ({ ok: false as const, error: "It did not start." }))
+      .then((result) => { if (result && isCurrent()) record(name, server, botId, key, result); })
+      .finally(() => {
+        running.delete(work);
+        if (latestChecks.get(id)?.work === work) latestChecks.delete(id);
+      });
+    latestChecks.set(id, { key, work });
+    running.add(work);
     return work;
   };
 
   const checkUsers = (name: string, force: boolean) => {
-    const server = deps.servers()[name];
+    const server = ownValue(deps.servers(), name);
     if (!server) return;
     for (const bot of deps.users(name)) {
       if (force || due(checkOf(name, server, bot.id))) void check(name, server, bot.id);
@@ -111,7 +151,7 @@ export function createMcpHealth(deps: McpHealthDeps) {
     async prepare(botId: string, names: readonly string[]): Promise<void> {
       const servers = deps.servers(), first: Promise<void>[] = [];
       for (const name of names) {
-        const server = servers[name];
+        const server = ownValue(servers, name);
         if (!server) continue;
         const last = checkOf(name, server, botId);
         if (!last) first.push(check(name, server, botId));
@@ -122,30 +162,38 @@ export function createMcpHealth(deps: McpHealthDeps) {
     /** `mounted` without the command servers that did not start. */
     usable<T extends McpServerSpec>(botId: string, mounted: Record<string, T>): Record<string, T> {
       const servers = deps.servers();
-      return Object.fromEntries(Object.entries(mounted).filter(([name]) => !servers[name] || checkOf(name, servers[name], botId)?.ok !== false));
+      return Object.fromEntries(Object.entries(mounted).filter(([name]) => {
+        const server = ownValue(servers, name);
+        return !server || checkOf(name, server, botId)?.ok !== false;
+      }));
     },
     /** Which of `names` are left out of this bot's turns, with why. */
     off(botId: string, names: readonly string[]): Array<{ name: string; error: string }> {
       const servers = deps.servers();
       return names.flatMap((name) => {
-        const last = servers[name] ? checkOf(name, servers[name], botId) : undefined;
+        const server = ownValue(servers, name);
+        const last = server ? checkOf(name, server, botId) : undefined;
         return last && !last.ok ? [{ name, error: last.error ?? "It did not start." }] : [];
       });
     },
-    /** Who a server is off for, by bot id. */
-    offFor(name: string): string[] {
-      const server = deps.servers()[name];
-      return server ? deps.users(name).filter((bot) => checkOf(name, server, bot.id)?.ok === false).map((bot) => bot.id) : [];
-    },
+    /** Which bots cannot use this server and the safe diagnosis for its current configuration. */
+    listing,
+    offFor: (name: string): string[] => listing(name)?.offFor ?? [],
     /** The bot's AI reported these did not connect: each is checked again now. */
     engineFailed(botId: string, names: readonly string[]): void {
       const servers = deps.servers();
-      for (const name of names) if (servers[name]) void check(name, servers[name], botId);
+      for (const name of names) {
+        const server = ownValue(servers, name);
+        if (server) void check(name, server, botId);
+      }
     },
     /** A server was added, changed or turned on: checked again now. */
     changed(name: string): void {
+      const before = deps.healthChanged ? listing(name)?.startupIssue : undefined;
+      for (const id of latestChecks.keys()) if (id.startsWith(`${name}\u0000`)) latestChecks.delete(id);
       delete state[name];
       save();
+      announceChange(name, before);
       checkUsers(name, true);
     },
     /** In the background, every enabled command server not checked yet. */
@@ -154,7 +202,7 @@ export function createMcpHealth(deps: McpHealthDeps) {
     },
     /** Settles once every check started so far has. */
     async settled(): Promise<void> {
-      while (running.size) await Promise.all(running.values());
+      while (running.size) await Promise.all(running);
     },
   };
 }

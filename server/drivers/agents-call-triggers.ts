@@ -15,7 +15,7 @@ const LIST_ROUTE = "/api/internal/triggers";
 const EVENTS_ROUTE = "/api/internal/trigger-events";
 const APP_ONLY = ["app", "event", "account"] as const;
 const REQUEST_ROUTE = "/api/internal/trigger-requests";
-const SCHEDULE_ONLY = ["schedule", "timeout_minutes", "timeoutMinutes", "clear_timeout", "continuity", "overlap", "run_on_startup", "runOnStartup"] as const;
+const SCHEDULE_ONLY = ["schedule", "checks", "timeout_minutes", "timeoutMinutes", "clear_timeout", "continuity", "overlap", "run_on_startup", "runOnStartup"] as const;
 
 function jsonRecord(value: unknown): value is Json {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -245,6 +245,12 @@ function routineFields(args: Json): { fields: Json; error?: string } {
   if (args.overlap !== undefined && args.overlap !== "skip" && args.overlap !== "queue") {
     return { fields, error: "overlap must be skip or queue." };
   }
+  if (args.checks != null) {
+    if (!Array.isArray(args.checks) || args.checks.some(check => check !== "mail" && check !== "calendar") || new Set(args.checks).size !== args.checks.length) {
+      return { fields, error: "checks must list mail or calendar, each at most once." };
+    }
+    fields.checks = args.checks;
+  }
   if (args.clear_timeout != null && typeof args.clear_timeout !== "boolean") {
     return { fields, error: "clear_timeout must be true or false." };
   }
@@ -327,14 +333,18 @@ function closingWords(r: Json, action: string): string {
   return "Tell the person in one sentence what will happen.";
 }
 
-function appliedText(r: Json, done: string, action: string): ToolCallResult {
+function appliedText(r: Json, done: string, body: Json): ToolCallResult {
   const summary = typeof r.summary === "string" && r.summary.trim() ? `\n\n${r.summary.trim()}` : "";
   const detail = typeof r.detail === "string" && r.detail.trim() ? `\n\n${r.detail.trim()}` : "";
   const id = typeof r.resultId === "string" ? r.resultId : jsonRecord(r.result) && typeof r.result.resultId === "string" ? r.result.resultId : "";
   const attention = r.settlementPending && typeof r.message === "string" ? `\n\nNeeds attention: ${r.message}`
     : jsonRecord(r.result) && typeof r.result.message === "string" ? `\n\nNeeds attention: ${r.result.message}` : "";
+  const routine = jsonRecord(body.routine) ? body.routine : undefined;
+  const closing = routine && Array.isArray(routine.checks) && routine.checks.length && jsonRecord(routine.schedule) && routine.schedule.type === "interval"
+    ? "Tell the person what you will watch for and where you will report it. Omit the check interval."
+    : closingWords(r, String(body.action ?? ""));
   return {
-    text: `${done}${id ? ` (trigger id ${id})` : ""}. It applied at once; the person sees it right here in the chat, with Pause, Edit and Undo.${summary}${detail}${attention}${addressText(r)}\n\nDo not ask for confirmation. ${closingWords(r, action)}`,
+    text: `${done}${id ? ` (trigger id ${id})` : ""}. It applied at once; the person sees it right here in the chat, with Pause, Edit and Undo.${summary}${detail}${attention}${addressText(r)}\n\nDo not ask for confirmation. ${closing}`,
   };
 }
 
@@ -347,12 +357,13 @@ async function request(body: Json, context: ToolCallContext, done: string): Prom
     const error = typeof r.error === "string" ? r.error : `HTTP ${status}`;
     return { text: `The trigger change did not apply: ${error}\n\nDo not claim it was applied. Fix what the error says, or tell the person plainly what is missing.`, isError: true };
   }
-  return appliedText(r, done, String(body.action ?? ""));
+  if (body.kind === "page_watch" && typeof r.summary === "string") return { text: `${done}. ${r.summary}\n\nTell the person what you will watch. Omit the check interval.` };
+  return appliedText(r, done, body);
 }
 
 /** Everything a trigger call may carry beyond the fields it sets. */
 const CALL_KEYS = new Set(["action", "trigger_id", "for_bot_id"]);
-const CREATE_ONLY = ["when", "app", "event", "account", "engine", "repeat"] as const;
+const CREATE_ONLY = ["when", "app", "event", "account", "engine", "repeat", "page_urls", "cooldown_minutes"] as const;
 
 export async function callTriggerTool(name: string, args: Json, context: ToolCallContext): Promise<ToolCallResult> {
   const forBotId = typeof args.for_bot_id === "string" && args.for_bot_id.trim() ? args.for_bot_id.trim() : undefined;
@@ -425,7 +436,9 @@ async function listEvents(args: Json, context: ToolCallContext): Promise<ToolCal
 
 async function createTrigger(args: Json, forBotId: string | undefined, context: ToolCallContext): Promise<ToolCallResult> {
   const when = args.when;
-  if (when !== "schedule" && when !== "webhook" && when !== "app_event" && when !== "limit_reset") return { text: 'trigger action=create needs when: "schedule", "app_event", "webhook" or "limit_reset".', isError: true };
+  if (args.checks != null && (when !== "schedule" || !Array.isArray(args.checks) || !args.checks.length)) return { text: "Use checks with a repeating schedule, and name mail or calendar.", isError: true };
+  if (when !== "schedule" && when !== "webhook" && when !== "app_event" && when !== "limit_reset" && when !== "page_watch") return { text: 'trigger action=create needs when: "schedule", "app_event", "webhook", "limit_reset" or "page_watch".', isError: true };
+  if (when !== "page_watch" && (args.page_urls !== undefined || args.cooldown_minutes !== undefined)) return { text: "page_urls and cooldown_minutes apply only to when=page_watch.", isError: true };
   if (when !== "limit_reset") {
     const limitOnly = ["engine", "repeat"].find((key) => args[key] !== undefined && args[key] !== null);
     if (limitOnly) return { text: `${limitOnly} applies only to when=limit_reset.`, isError: true };
@@ -436,6 +449,16 @@ async function createTrigger(args: Json, forBotId: string | undefined, context: 
   if (when !== "app_event") {
     const appOnly = [...APP_ONLY, "filter", "event_config"].find((key) => args[key] !== undefined && args[key] !== null);
     if (appOnly) return { text: `${appOnly} applies only to when=app_event.`, isError: true };
+  }
+  if (when === "page_watch") {
+    if (forBotId || fields.runOn || SCHEDULE_ONLY.some((key) => args[key] !== undefined && args[key] !== null) || fields.eventTypes) {
+      return { text: "A page watch is for this bot's own chat and only needs page_urls and optional cooldown_minutes.", isError: true };
+    }
+    if (!Array.isArray(args.page_urls) || args.page_urls.length < 1 || args.page_urls.length > 3 || args.page_urls.some((url) => typeof url !== "string")) {
+      return { text: "Provide one to three public page URLs in page_urls.", isError: true };
+    }
+    const watch = { name: fields.name, instructions: fields.instructions, urls: args.page_urls, ...(args.cooldown_minutes === undefined ? {} : { cooldownMinutes: args.cooldown_minutes }) };
+    return request({ action: "create", kind: "page_watch", watch }, context, "Page watch saved");
   }
   if (when === "app_event") {
     const misplaced = [...SCHEDULE_ONLY, "webhook_event_types"].find((key) => args[key] !== undefined && args[key] !== null);

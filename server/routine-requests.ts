@@ -1,9 +1,14 @@
 import { createHash } from "node:crypto";
+import { readCheckUndo, saveCheckUndo } from "./host/routine-chat-checks.ts";
+import type { RoutineAccountSnapshot } from "./routine-team-binding.ts";
 import { isDeepStrictEqual } from "node:util";
 
 import { formatInstant, routineCronText } from "./routine-cron-text.ts";
-import { conversationLanguage } from "./server-lines.ts";
+import { conversationLanguage, serverLine } from "./server-lines.ts";
+import { intlLocale } from "./language.ts";
 import { plainClock, plainTimeZone, plainWeekdays } from "../shared/plain-time-zone.ts";
+import { asSchedule, effectiveSchedule, requestSchedule, schedulePatch, type LimitResetEngines } from "./routine-request-schedules.ts";
+export { asSchedule, type LimitResetEngines } from "./routine-request-schedules.ts";
 import { normalizeCronSchedule, nextCronRuns } from "../shared/routine-schedule.ts";
 import { newId } from "./contracts.ts";
 import { UNDO_STALE, type DirectApply, type DirectApplyCheck } from "./direct-apply.ts";
@@ -24,7 +29,6 @@ import {
   type RoutineManager,
   type RoutineRequestCommit,
   type RoutineSchedule,
-  type RoutineScheduleInput,
 } from "./routines.ts";
 import type {
   RoutineRequestCardData,
@@ -127,6 +131,7 @@ export interface ProposeRoutineRequestArgs {
   from?: { botId: string; name: string; color: string };
   /** Caller/turn lease, checked synchronously right before the durable card append. */
   canCommit?: () => boolean; approvalCreator?: string;
+  captureChecks?: (operation: RoutineRequestOperation) => Promise<RoutineAccountSnapshot | undefined>;
 }
 
 export interface RoutineProposalResult {
@@ -365,6 +370,7 @@ function normalizeDefinition(input: RoutineToolDefinitionInput, now: number, own
   return {
     name: text(input.name, "name", 80),
     instructions: text(input.instructions, "instructions", 20_000),
+    ...(input.checks ? { checks: input.checks } : {}),
     schedule: normalizeSchedule(input.schedule, now, ownEngine),
     runOn: runOn(input.runOn),
     durationMinutes: duration(input.durationMinutes),
@@ -379,6 +385,7 @@ function normalizeChanges(input: RoutineToolChangesInput, now: number, ownEngine
   const changes: RoutineRequestChanges = {};
   if (input.name !== undefined) changes.name = text(input.name, "name", 80);
   if (input.instructions !== undefined) changes.instructions = text(input.instructions, "instructions", 20_000);
+  if (input.checks !== undefined) changes.checks = input.checks;
   if (input.schedule !== undefined) changes.schedule = normalizeScheduleChanges(input.schedule, now, ownEngine);
   if (input.runOn !== undefined) changes.runOn = runOn(input.runOn);
   if (input.durationMinutes !== undefined) changes.durationMinutes = duration(input.durationMinutes);
@@ -447,89 +454,6 @@ function normalizedOperation(
     expectedUpdatedAt: current.updatedAt,
     ...(validated.forBot ? { forBot: validated.forBot } : {}),
   };
-}
-
-export function asSchedule(schedule: RoutineRequestSchedule, now: number): RoutineSchedule {
-  if (schedule.type === "cron") return { ...schedule };
-  if (schedule.type === "limit_reset") return { type: "limit_reset", engine: schedule.engine, repeat: schedule.repeat, at: null };
-  if (schedule.type === "once") return { type: "once", at: schedule.at };
-  if (schedule.type === "interval") {
-    return {
-      type: "interval",
-      everyMinutes: schedule.everyMinutes,
-      anchorAt: schedule.anchorAt ?? now,
-      ...(schedule.weekdays === undefined ? {} : { weekdays: [...schedule.weekdays] }),
-      ...(schedule.window === undefined ? {} : { window: { ...schedule.window } }),
-      ...(schedule.endsAt === undefined ? {} : { endsAt: schedule.endsAt }),
-    };
-  }
-  return { type: "daily", time: schedule.time, weekdays: [...schedule.weekdays] };
-}
-
-function schedulePatch(
-  schedule: RoutineRequestScheduleChanges,
-  now: number,
-  current: RoutineSchedule,
-): RoutineScheduleInput {
-  if (schedule.type !== "interval") return asSchedule(schedule, now);
-  return {
-    type: "interval",
-    everyMinutes: schedule.everyMinutes,
-    anchorAt: schedule.anchorAt ?? (current.type === "interval" ? current.anchorAt : now),
-    ...(Object.hasOwn(schedule, "weekdays")
-      ? { weekdays: schedule.weekdays === null ? null : [...schedule.weekdays!] }
-      : {}),
-    ...(Object.hasOwn(schedule, "window")
-      ? { window: schedule.window === null ? null : { ...schedule.window! } }
-      : {}),
-    ...(Object.hasOwn(schedule, "endsAt") ? { endsAt: schedule.endsAt } : {}),
-  };
-}
-
-function effectiveSchedule(
-  current: RoutineRequestSchedule,
-  incoming: RoutineRequestScheduleChanges,
-): RoutineRequestSchedule {
-  if (incoming.type === "cron" || incoming.type === "limit_reset") return { ...incoming };
-  if (incoming.type !== "interval") {
-    return incoming.type === "once"
-      ? { type: "once", at: incoming.at }
-      : { type: "daily", time: incoming.time, weekdays: [...incoming.weekdays] };
-  }
-  const previous = current.type === "interval" ? current : undefined;
-  const merged: Extract<RoutineRequestSchedule, { type: "interval" }> = {
-    type: "interval",
-    everyMinutes: incoming.everyMinutes,
-    ...(incoming.anchorAt !== undefined
-      ? { anchorAt: incoming.anchorAt }
-      : previous?.anchorAt !== undefined
-        ? { anchorAt: previous.anchorAt }
-        : {}),
-  };
-  const weekdays = incoming.weekdays === undefined ? previous?.weekdays : incoming.weekdays;
-  if (weekdays !== undefined && weekdays !== null) merged.weekdays = [...weekdays];
-  const window = incoming.window === undefined ? previous?.window : incoming.window;
-  if (window !== undefined && window !== null) merged.window = { ...window };
-  const endsAt = incoming.endsAt === undefined ? previous?.endsAt : incoming.endsAt;
-  if (endsAt !== undefined && endsAt !== null) merged.endsAt = endsAt;
-  return merged;
-}
-
-/** Names an engine and says when its usage limit resets, for a limit-reset routine's card. */
-export interface LimitResetEngines {
-  name(engine: string): string;
-  resetAt(engine: string): number | null;
-  /** The engine a bot works on now, for a limit-reset routine that names none. */
-  botEngine(botId: string): string | undefined;
-}
-
-/** A stored routine's schedule as a request names it: a limit-reset time is the engine's, never part of the request. */
-function requestSchedule(schedule: RoutineSchedule): RoutineRequestSchedule {
-  if (schedule.type === "limit_reset") return { type: "limit_reset", engine: schedule.engine, repeat: schedule.repeat };
-  if (schedule.type === "interval") {
-    return { ...schedule, ...(schedule.weekdays ? { weekdays: [...schedule.weekdays] } : {}), ...(schedule.window ? { window: { ...schedule.window } } : {}) };
-  }
-  return schedule.type === "daily" ? { ...schedule, weekdays: [...schedule.weekdays] } : { ...schedule };
 }
 
 function nextForOperation(operation: RoutineRequestOperation, manager: RoutineManager, now: number, engines?: LimitResetEngines): number | null {
@@ -609,6 +533,7 @@ function effectiveDefinition(operation: RoutineRequestOperation, manager: Routin
   const base: RoutineRequestDefinition = {
     name: existing.name,
     instructions: existing.prompt,
+    ...(existing.checks ? { checks: existing.checks } : {}),
     schedule: requestSchedule(existing.schedule),
     runOn: existing.runOn,
     durationMinutes: existing.durationMinutes,
@@ -629,6 +554,8 @@ function effectiveDefinition(operation: RoutineRequestOperation, manager: Routin
   if (runsOnce(merged.schedule)) delete merged.runOnStartup;
   return merged;
 }
+
+const checkNames = { mail: "server.runs.checkMail", calendar: "server.runs.checkCalendar", runs: "server.runs.checkResults" } as const;
 
 function cardCopy(
   operation: RoutineRequestOperation,
@@ -700,6 +627,10 @@ function cardCopy(
       `Runs on: ${destination}`,
       `Run limit: ${definition.timeoutMinutes === undefined ? "No limit" : `${definition.timeoutMinutes} minutes`}`,
       `Continuity: ${definition.continuity ? "Carries the previous run's report into the next run" : "Each run starts fresh"}`,
+      ...(definition.checks?.length ? [serverLine(language, "server.runs.checkBeforeRunning", {
+        checks: new Intl.ListFormat(intlLocale(language)).format(definition.checks.map(check => serverLine(language, checkNames[check]))),
+      })] : []),
+      ...(operation.action === "update" && operation.changes.checks?.length === 0 ? [serverLine(language, "server.runs.checksRemoved")] : []),
       `While busy: ${definition.overlap === "queue" ? "Queue one scheduled run; skip further occurrences until it starts" : "Skip overlapping scheduled occurrences"}`,
       ...(definition.runOnStartup || (operation.action === "update" && operation.changes.runOnStartup !== undefined)
         ? [`On startup: ${definition.runOnStartup ? "Also runs once each time OpenBot starts" : "Runs only on its schedule"}`]
@@ -720,6 +651,7 @@ function inputFromDefinition(definition: RoutineRequestDefinition, botId: string
   return {
     name: definition.name,
     prompt: definition.instructions,
+    ...(definition.checks?.length ? { checks: definition.checks } : {}),
     botId,
     runOn: definition.runOn,
     enabled: true,
@@ -740,6 +672,7 @@ function updateFromChanges(
   const patch: Partial<RoutineInput> = {};
   if (changes.name !== undefined) patch.name = changes.name;
   if (changes.instructions !== undefined) patch.prompt = changes.instructions;
+  if (changes.checks !== undefined) patch.checks = changes.checks;
   if (changes.schedule !== undefined) patch.schedule = schedulePatch(changes.schedule, now, currentSchedule);
   if (changes.runOn !== undefined) patch.runOn = changes.runOn;
   if (changes.durationMinutes !== undefined) patch.durationMinutes = changes.durationMinutes;
@@ -821,6 +754,7 @@ function revalidateOperation(operation: RoutineRequestOperation, manager: Routin
         || Boolean(routine.continuity) !== Boolean(definition.continuity)
         || (routine.overlap ?? "skip") !== (definition.overlap ?? "skip")
         || Boolean(routine.runOnStartup) !== Boolean(definition.runOnStartup)
+        || !isDeepStrictEqual([...(routine.checks ?? [])].sort(), [...(definition.checks ?? [])].sort())
         || (routine.attachments?.length ?? 0) > 0) return false;
       if (schedule.type === "limit_reset" || routine.schedule.type === "limit_reset") {
         return schedule.type === routine.schedule.type && isDeepStrictEqual(requestSchedule(schedule), requestSchedule(routine.schedule));
@@ -859,6 +793,10 @@ function revalidateOperation(operation: RoutineRequestOperation, manager: Routin
     ? operation.routine.runOnStartup === true
     : operation.action === "update" && operation.changes.runOnStartup === true;
   const startSchedule = schedule ?? current?.schedule;
+  const checks = operation.action === "create" ? operation.routine.checks : operation.action === "update" ? operation.changes.checks ?? current?.checks : undefined;
+  if (checks?.length && (current?.target === "room-goal" || startSchedule && (runsOnce(startSchedule) || startSchedule.type === "limit_reset"))) {
+    throw new RoutineRequestError("Connected-app checks need a repeating time schedule on a bot.");
+  }
   if (startsWithApp && startSchedule && runsOnce(startSchedule)) {
     throw new RoutineRequestError("Only a repeating routine can also run when OpenBot starts. A one-time routine just runs at its time.");
   }
@@ -894,11 +832,14 @@ function revalidateOperation(operation: RoutineRequestOperation, manager: Routin
 }
 
 function routineSnapshot(routine: Routine): RoutineRequestSnapshot | undefined {
-  if (routine.attachments?.length) return undefined;
+  if (routine.attachments?.length || routine.pageWatch) return undefined;
   if (redactSecretsInText(routine.name) !== routine.name || redactSecretsInText(routine.prompt) !== routine.prompt) return undefined;
   const snapshot: RoutineRequestSnapshot = {
     name: routine.name,
     instructions: routine.prompt,
+    checks: routine.checks ?? [],
+    ...(routine.access ? { access: routine.access } : {}),
+    ...(routine.deliver ? { deliver: routine.deliver } : {}),
     schedule: requestSchedule(routine.schedule),
     runOn: routine.runOn,
     durationMinutes: routine.durationMinutes,
@@ -919,6 +860,7 @@ function restorePatch(before: RoutineRequestSnapshot, now: number): Partial<Rout
   return {
     name: before.name,
     prompt: before.instructions,
+    ...(before.checks !== undefined ? { checks: before.checks, access: before.access ?? null, deliver: before.deliver ?? null } : {}),
     runOn: before.runOn,
     schedule: schedule.type === "interval"
       ? { ...schedule, weekdays: schedule.weekdays ?? null, window: schedule.window ?? null, endsAt: schedule.endsAt ?? null }
@@ -982,6 +924,7 @@ export class RoutineRequestService {
       if (refusal) throw new RoutineRequestError(refusal, 403);
     }
     await this.requireCloudReadiness(operation, botId);
+    const snapshot = submitted && args.captureChecks ? await args.captureChecks(operation) : undefined;
     // The probe is async: re-check the captured revision before persisting the snapshot.
     const cardAt = this.now();
     revalidateOperation(operation, this.routines, botId, cardAt);
@@ -1042,7 +985,11 @@ export class RoutineRequestService {
     if (!automatic) return proposal;
     let result: ResolveRoutineRequestResult;
     try {
-      result = this.resolve({ botId, threadId, requestId, behavior: "allow", approvalCreator: args.approvalCreator });
+      if (operation.action !== "create" && operation.action !== "run_now") {
+        const previous = this.routines.checkTeamBinding(operation.routineId);
+        if (previous) saveCheckUndo(payload, previous);
+      }
+      result = this.resolve({ botId, threadId, requestId, behavior: "allow", approvalCreator: args.approvalCreator, snapshot });
     } catch (error) {
       result = { claimed: true, state: "invalid", error: error instanceof Error ? error.message : String(error), status: error instanceof RoutineRequestError ? error.status : 400 };
     }
@@ -1096,7 +1043,7 @@ export class RoutineRequestService {
     }
   }
 
-  undo(args: { botId: string; threadId: string; requestId: string }): UndoRoutineRequestResult {
+  undo(args: { botId: string; threadId: string; requestId: string; person?: string }): UndoRoutineRequestResult {
     const message = this.store
       .messagesFor(args.threadId)
       .find((candidate) => candidate.card?.requestId === args.requestId && candidate.card.routineRequest);
@@ -1119,6 +1066,8 @@ export class RoutineRequestService {
     let routineId: string;
     let restoredId: string | undefined;
     try {
+      const snapshot = operation.action !== "create" && operation.action !== "run_now" ? readCheckUndo(payload) : undefined;
+      if (snapshot && (snapshot.personKey !== args.person || snapshot.threadId !== args.threadId)) return stale;
       switch (operation.action) {
         case "run_now":
           return cannot("A routine run can't be undone.");
@@ -1140,7 +1089,7 @@ export class RoutineRequestService {
           const patch = operation.action === "update"
             ? restorePatch(undo.before!, now)
             : { enabled: operation.action === "pause" };
-          if (!this.routines.update(routineId, patch)) return stale;
+          if (!this.routines.update(routineId, patch, undefined, args.person, snapshot)) return stale;
           break;
         }
         case "delete": {
@@ -1150,6 +1099,9 @@ export class RoutineRequestService {
           restoredId = this.routines.create({
             name: before.name,
             prompt: before.instructions,
+            ...(before.checks?.length ? { checks: before.checks } : {}),
+            ...(before.access ? { access: before.access } : {}),
+            ...(before.deliver ? { deliver: before.deliver } : {}),
             botId: owner,
             ...(before.target ? { target: before.target, groupId: before.groupId } : {}),
             runOn: before.runOn,
@@ -1161,7 +1113,7 @@ export class RoutineRequestService {
             ...(before.overlap === "queue" ? { overlap: "queue" as const } : {}),
             ...(before.runOnStartup ? { runOnStartup: true } : {}),
             ...(before.resultsThreadId ? { resultsThreadId: before.resultsThreadId } : {}),
-          }).id;
+          }, undefined, args.person, snapshot).id;
           break;
         }
         default:
@@ -1207,7 +1159,7 @@ export class RoutineRequestService {
     botId: string;
     threadId: string;
     requestId: string;
-    behavior: string | undefined; approvalCreator?: string;
+    behavior: string | undefined; approvalCreator?: string; snapshot?: RoutineAccountSnapshot;
   }): ResolveRoutineRequestResult {
     const message = this.store
       .messagesFor(args.threadId)
@@ -1303,7 +1255,7 @@ export class RoutineRequestService {
         const refusal = this.validateTarget(payload.botId, payload.operation.forBot);
         if (refusal) throw new RoutineRequestError(refusal, 404, { terminal: true });
       }
-      const resultId = this.apply(payload, message.id, fingerprint, args.approvalCreator);
+      const resultId = this.apply(payload, message.id, fingerprint, args.approvalCreator, args.snapshot);
       return this.settleApplied(args.threadId, message.id, card, payload, resultId);
     } catch (error) {
       const status = error instanceof RoutineRequestError ? error.status : 400;
@@ -1388,7 +1340,7 @@ export class RoutineRequestService {
     }
   }
 
-  private apply(payload: RoutineRequestCardData, messageId: string, fingerprint: string, approvalCreator?: string): string {
+  private apply(payload: RoutineRequestCardData, messageId: string, fingerprint: string, approvalCreator?: string, snapshot?: RoutineAccountSnapshot): string {
     const operation = payload.operation;
     const confirmationAt = this.now();
     switch (operation.action) {
@@ -1405,7 +1357,7 @@ export class RoutineRequestService {
           action: "create",
           fingerprintVersion: ROUTINE_REQUEST_FINGERPRINT_VERSION,
           fingerprint,
-        }, approvalCreator).id;
+        }, approvalCreator, snapshot).id;
       case "update": {
         const current = verifyManageSnapshot(operation, this.routines, operation.forBot?.botId ?? payload.botId);
         const updated = this.routines.update(
@@ -1419,7 +1371,7 @@ export class RoutineRequestService {
             action: "update",
             fingerprintVersion: ROUTINE_REQUEST_FINGERPRINT_VERSION,
             fingerprint,
-          },
+          }, approvalCreator, snapshot,
         );
         if (!updated) throw new RoutineRequestError("That routine no longer exists", 404);
         return updated.id;
@@ -1435,7 +1387,7 @@ export class RoutineRequestService {
           action: operation.action,
           fingerprintVersion: ROUTINE_REQUEST_FINGERPRINT_VERSION,
           fingerprint,
-        });
+        }, approvalCreator, snapshot);
         if (!updated) throw new RoutineRequestError("That routine no longer exists", 404);
         return updated.id;
       }
@@ -1449,7 +1401,7 @@ export class RoutineRequestService {
           action: "run_now",
           fingerprintVersion: ROUTINE_REQUEST_FINGERPRINT_VERSION,
           fingerprint,
-        });
+        }, approvalCreator);
         if (!run) throw new RoutineRequestError("That routine no longer exists", 404);
         return run.id;
       }

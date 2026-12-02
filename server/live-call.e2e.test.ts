@@ -9,7 +9,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { LIVE_COPY } from "../shared/live-approval.ts";
 import { cloudPairingSignature } from "./cloud-home.ts";
 import { CLOUD_HOME_PLACE } from "./system-prompt.ts";
-import type { LiveCallState } from "../shared/wire.ts";
+import type { LiveTranscriptPage } from "../shared/live-call-wire.ts";
+import type { LiveCallState, WireMessage } from "../shared/wire.ts";
 import { removeTempDir, waitForExit } from "./testing/cleanup.ts";
 import { startFakeOpenAiLive, type FakeOpenAiLive } from "./testing/fake-openai-live.ts";
 import { freePortBlock } from "./testing/ports.ts";
@@ -61,9 +62,9 @@ posixOnly("Live call e2e", () => {
     return bots.find((bot) => bot.id === botId)?.busy === true;
   };
   const spokenTurnsLogged = () => serverOutput().split("text=(spoken)").length - 1;
-  const startCall = async (botId: string, client: LiveCallState["client"] = "desktop") => {
+  const startCall = async (botId: string, client: LiveCallState["client"] = "desktop", keepTranscript = false, threadId?: string) => {
     const before = live.sessions.length;
-    const started = await post("/api/live/session", { botId, sdp: SDP, client });
+    const started = await post("/api/live/session", { botId, threadId, sdp: SDP, client, ...(keepTranscript ? { keepTranscript } : {}) });
     expect(started.status).toBe(201);
     const { call } = started.body as { call: LiveCallState };
     const session = live.sessions[before];
@@ -131,6 +132,7 @@ posixOnly("Live call e2e", () => {
         OMB_WEBHOOK_PORT: String(port + 1),
         OMB_OPENAI_LIVE_URL: live.url,
         OMB_OPENAI_LIVE_KEY: LIVE_KEY,
+        OMB_TEST_INTERNAL_CAPABILITY_KEY: "live-history-fixture",
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -200,6 +202,151 @@ posixOnly("Live call e2e", () => {
       expect(JSON.stringify(sse.frames)).not.toContain(LIVE_KEY);
     } finally {
       sse.close();
+    }
+  }, 40_000);
+
+  it("leaves the written reply in the main chat and confirms it once on the call", async () => {
+    const bot = await createBot();
+    const { call, session } = await startCall(bot.id);
+    try {
+      await live.waitForAttach(session.id);
+      live.emit(session.id, { type: "session.input_transcript.delta", delta: "Please leave the result in the chat", start_ms: 100, end_ms: 900 });
+      live.emit(session.id, { type: "session.delegation.created", offset_ms: 950, delegation: { id: "del_written", target: "client" } });
+      await live.waitForCommand(session.id, (command) => command.type === "session.commentary.append" && command.content === "My reply is in the chat.", 20_000);
+      await post("/api/live/call/end", { callId: call.callId });
+      const { messages } = await (await fetch(`${base}/api/threads/${bot.threadId}/messages`)).json() as { messages: unknown[] };
+      expect(messages).toEqual(expect.arrayContaining([
+        expect.objectContaining({ role: "user", via: "call", callId: call.callId, text: "Please leave the result in the chat" }),
+        expect.objectContaining({ role: "bot", text: "Six times seven is 42." }),
+      ]));
+      const spoken = session.commands.filter((command) => command.type === "session.commentary.append");
+      expect(spoken.map((command) => command.content)).toEqual(["My reply is in the chat."]);
+    } finally {
+      await post("/api/live/call/end", { callId: call.callId });
+    }
+  }, 40_000);
+
+  it("retrieves a kept request from the middle of a finished long call using the main chat's own search and read", async () => {
+    const bot = await createBot();
+    const { call, session } = await startCall(bot.id);
+    const middle = "The meeting place we agreed at lunch was JuniperHarbor.";
+    try {
+      await live.waitForAttach(session.id);
+      for (const [i, text] of ["Opening notes. ".repeat(150), middle, "Closing notes. ".repeat(150)].entries()) {
+        const at = 1_000 + i * 1_800_000;
+        const id = `hist_${i}`;
+        live.emit(session.id, { type: "session.input_transcript.delta", delta: text, start_ms: at, end_ms: at + 700 });
+        live.emit(session.id, { type: "session.delegation.created", offset_ms: at + 800, delegation: { id, target: "client" } });
+        await live.waitForCommand(session.id, (command) => command.type === "session.commentary.append" && command.delegation_id === id, 20_000);
+      }
+      await post("/api/live/call/end", { callId: call.callId });
+      const minted = await post("/api/testing/internal-capability", { botId: bot.id, threadId: bot.threadId }, { "x-openbot-test-capability": "live-history-fixture" });
+      expect(minted.status).toBe(201);
+      const headers = { authorization: `Bearer ${(minted.body as { token: string }).token}` };
+      const found = await fetch(`${base}/api/internal/session-search?fromBotId=${bot.id}&scope=conversations&q=JuniperHarbor`, { headers });
+      expect(found.status).toBe(200);
+      const { hits } = await found.json() as { hits: { threadId: string; messageId: string }[] };
+      expect(hits).toHaveLength(1);
+      const read = await fetch(`${base}/api/internal/session-read?fromBotId=${bot.id}&threadId=${hits[0]!.threadId}&messageId=${hits[0]!.messageId}`, { headers });
+      expect(read.status).toBe(200);
+      expect(await read.json()).toMatchObject({ text: middle });
+    } finally {
+      await post("/api/live/call/end", { callId: call.callId });
+    }
+  }, 75_000);
+
+  it("pages an opted-in conversation only in its own chat and starts the next call with requests and results only", async () => {
+    const bot = await createBot();
+    const sse = await openSse(`${base}/api/events`);
+    const middle = "CobaltQuayで京都駅までの道を調べた";
+    const headersFor = async (threadId: string) => {
+      const minted = await post("/api/testing/internal-capability", { botId: bot.id, threadId }, { "x-openbot-test-capability": "live-history-fixture" });
+      expect(minted.status).toBe(201);
+      return { authorization: `Bearer ${(minted.body as { token: string }).token}` };
+    };
+    const lines = async () => ((await (await fetch(`${base}/api/threads/${bot.threadId}/messages`)).json()) as { messages: WireMessage[] }).messages;
+    const uiPage = async (callId: string, number: number) => {
+      const url = new URL("/api/live/transcript", base);
+      url.search = new URLSearchParams({ botId: bot.id, threadId: bot.threadId, callId, page: String(number) }).toString();
+      return (await (await fetch(url)).json() as { page: LiveTranscriptPage | null }).page;
+    };
+    let running = "";
+    try {
+      const first = await startCall(bot.id, "desktop", true);
+      running = first.call.callId;
+      await sse.until((f) => f.kind === "live.call" && f.call?.callId === running && f.call?.status === "live");
+      live.emit(first.session.id, { type: "session.input_transcript.delta", delta: "Opening ".repeat(600), start_ms: 0, end_ms: 10_000 });
+      live.emit(first.session.id, { type: "session.output_transcript.delta", delta: `At lunch I said ${middle}. ${"Speaking ".repeat(500)}`, start_ms: 1_800_000, end_ms: 1_810_000 });
+      live.emit(first.session.id, { type: "session.input_transcript.delta", delta: "Ending ".repeat(690), start_ms: 3_600_000, end_ms: 3_610_000 });
+      await expect.poll(() => uiPage(running, 3)).not.toBeNull();
+      expect((await post("/api/live/call/end", { callId: running })).status).toBe(200);
+      const completed = await lines();
+      expect(completed.find((m) => m.call?.callId === running)?.call?.transcriptKept).toBe(true);
+      expect(JSON.stringify(completed)).not.toContain(middle);
+      const firstPage = await uiPage(running, 1);
+      expect(firstPage?.pages).toBeGreaterThanOrEqual(4);
+      const pages = await Promise.all(Array.from({ length: firstPage!.pages }, (_, index) => uiPage(running, index + 1)));
+      expect(pages.every((page) => page && page.text.length <= 4_000)).toBe(true);
+      expect(pages[1]?.text).toContain(`Bot: At lunch I said ${middle}.`);
+      const mine = await headersFor(bot.threadId);
+      const find = `${base}/api/internal/session-search?fromBotId=${bot.id}&scope=conversations&q=${encodeURIComponent("「京都駅」")}`;
+      const discovery = await (await fetch(find, { headers: mine })).json() as { hits: { messageId: string; threadId: string }[] };
+      expect(discovery).toMatchObject({ hits: [{ threadId: bot.threadId, current: true }] });
+      const readBase = `${base}/api/internal/session-read?fromBotId=${bot.id}&threadId=${bot.threadId}&messageId=`;
+      const read = readBase + discovery.hits[0]!.messageId;
+      const found = await (await fetch(read, { headers: mine })).json() as { text: string };
+      expect(found.text).toContain(pages[1]!.text);
+      for (const [label, page] of [["Previous", pages[0]!], ["Next", pages[2]!]] as const) {
+        const id = new RegExp(label + " page: message ([\\w-]+)").exec(found.text)?.[1];
+        expect(id).toBeTruthy();
+        const neighbor = await (await fetch(readBase + id, { headers: mine })).json() as { text: string };
+        expect(neighbor.text).toContain(page.text);
+      }
+      const other = await post(`/api/bots/${bot.id}/tasks`, {});
+      const elsewhere = await headersFor((other.body as { task: { threadId: string } }).task.threadId);
+      expect(await (await fetch(find, { headers: elsewhere })).json()).toMatchObject({ hits: [] });
+      expect((await fetch(read, { headers: elsewhere })).status).toBe(404);
+      expect(JSON.stringify(await (await fetch(`${base}/api/search?q=${middle}`)).json())).not.toContain(middle);
+      expect(serverOutput()).not.toContain(middle);
+
+      const second = await startCall(bot.id, "desktop", false, bot.threadId);
+      expect(second.call.threadId).toBe(first.call.threadId);
+      running = second.call.callId;
+      expect(JSON.stringify(second.session.body)).not.toContain(middle);
+      await sse.until((f) => f.kind === "live.call" && f.call?.callId === running && f.call?.status === "live");
+      live.emit(second.session.id, { type: "session.input_transcript.delta", delta: "PrivateSideRemark", start_ms: 100, end_ms: 600 });
+      expect((await post("/api/live/call/end", { callId: running })).status).toBe(200);
+      const after = await lines();
+      expect(await uiPage(running, 1)).toBeNull();
+      expect(after.find((m) => m.call?.callId === running)?.call?.transcriptKept).toBeUndefined();
+      expect(JSON.stringify(after)).not.toContain("PrivateSideRemark");
+    } finally {
+      if (running) await post("/api/live/call/end", { callId: running });
+      sse.close();
+    }
+  }, 45_000);
+
+  it("sends the chosen pace to the speech model at startup and changes the running call after the slider is saved", async () => {
+    const save = async (voiceSpeed: number) => {
+      const response = await fetch(`${base}/api/live/settings`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ voiceSpeed }) });
+      expect(response.status).toBe(200);
+    };
+    const bot = await createBot();
+    let running = "";
+    try {
+      await save(0.5);
+      const { call, session } = await startCall(bot.id);
+      running = call.callId;
+      expect((session.body.session as { instructions: string }).instructions).toContain("0.5 times your normal conversational speaking rate");
+      await live.waitForAttach(session.id);
+      for (const rate of [0.75, 1, 1.25, 1.5, 1.75, 2]) {
+        await save(rate);
+        await live.waitForCommand(session.id, (command) => command.type === "session.instructions.append" &&
+          command.delegation_id === null && String(command.content).includes(`use ${rate} times your normal conversational speaking rate`));
+      }
+    } finally {
+      if (running) await post("/api/live/call/end", { callId: running });
+      await save(1);
     }
   }, 40_000);
 

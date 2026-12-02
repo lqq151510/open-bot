@@ -60,12 +60,6 @@ export const MEDIA_CONNECT_TIMEOUT_MS = 20_000;
 class LiveUnsupportedError extends Error {}
 
 let audio: HTMLAudioElement | null = null;
-let playbackRate = 1;
-/** Change the playback rate now and apply it to the next remote Live audio track. */
-export function setLivePlaybackRate(rate: number): void {
-  playbackRate = Number.isFinite(rate) && rate >= 0.75 && rate <= 1.5 ? rate : 1;
-  if (audio) audio.playbackRate = playbackRate;
-}
 const defaults: LiveMediaDeps = {
   getUserMedia: (constraints) => {
     if (!globalThis.navigator?.mediaDevices?.getUserMedia) return Promise.reject(new LiveUnsupportedError(t("call.live.unsupported")));
@@ -78,7 +72,6 @@ const defaults: LiveMediaDeps = {
   request: (path, init) => api(path, init),
   playRemote: async (track) => {
     audio ??= Object.assign(document.createElement("audio"), { autoplay: true });
-    audio.playbackRate = playbackRate;
     audio.srcObject = new MediaStream([track]);
     await audio.play();
   },
@@ -185,7 +178,7 @@ function liveClient(capabilities: DesktopCapabilities): "desktop" | "web" {
   return inWebBrowser(capabilities) ? "web" : "desktop";
 }
 
-export async function startLiveCall(target: { botId: string; threadId: string }): Promise<void> {
+export async function startLiveCall(target: { botId: string; threadId: string; keepTranscript?: boolean }): Promise<void> {
   if (isLiveCallRunning(state.phase)) return;
   release();
   const mine = ++generation;
@@ -229,7 +222,7 @@ export async function startLiveCall(target: { botId: string; threadId: string })
     if (!sdp) throw new Error(t("call.live.noOffer"));
     const result = await deps.request<{ call: LiveCallState; transport: { sdp: string } }>("/api/live/session", {
       method: "POST",
-      body: JSON.stringify({ botId: target.botId, threadId: target.threadId, sdp, client: liveClient(deps.capabilities()) }),
+      body: JSON.stringify({ botId: target.botId, threadId: target.threadId, ...(target.keepTranscript ? { keepTranscript: true } : {}), sdp, client: liveClient(deps.capabilities()) }),
       timeoutMs: 35_000,
     });
     if (mine !== generation) {

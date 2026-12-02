@@ -38,7 +38,7 @@ function sendsWithoutAsking(rule: OutboundPolicy | undefined, fullAccess: boolea
 
 export interface OutboundHold {
   /** A send goes out without asking (Full access with no rule of its own, or "allow") or waits on the "Send on your behalf?" card. `fullAccess`: the turn runs at Full access. */
-  hold(input: { bot: OutboundHoldBot; threadId: string; tool: string; calls: ConnectorCall[]; opaque: boolean; fullAccess: boolean; mustAsk?: boolean; reviewOnly?: boolean; active: () => boolean }): Promise<OutboundHoldAnswer>;
+  hold(input: { bot: OutboundHoldBot; threadId: string; tool: string; calls: ConnectorCall[]; opaque: boolean; fullAccess: boolean; mustAsk?: boolean; forceReview?: boolean; reviewOnly?: boolean; active: () => boolean }): Promise<OutboundHoldAnswer>;
   /** At dispatch time, against the bot as it is now: a send that needs no card is recorded; otherwise the hold must have been approved. Throws the refusal text. */
   beforeDispatch(input: { bot: OutboundHoldBot; threadId: string; tool: string; opaque: boolean; fullAccess: boolean; mustAsk?: boolean; approved: boolean }): void;
 }
@@ -49,9 +49,9 @@ export function createOutboundHold(deps: OutboundHoldDeps): OutboundHold {
   const { holdMs } = deps;
 
   return {
-    async hold({ bot: currentSender, threadId, tool: outboundTool, calls: outboundCalls, opaque, fullAccess, mustAsk, reviewOnly, active }) {
+    async hold({ bot: currentSender, threadId, tool: outboundTool, calls: outboundCalls, opaque, fullAccess, mustAsk, forceReview, reviewOnly, active }) {
       const refuseOutbound = (text: string): OutboundHoldAnswer => ({ ok: false, text });
-      if (mustAsk || !sendsWithoutAsking(currentSender.outbound, fullAccess, opaque)) {
+      if (forceReview || mustAsk || !sendsWithoutAsking(currentSender.outbound, fullAccess, opaque)) {
         const heldCode = mustAsk ? "approval.held.alwaysAsk" : "approval.held.outbound";
         const { app, calls, summary } = outboundCard(outboundCalls);
         const owner = connectorThread(currentSender.id, threadId);

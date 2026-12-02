@@ -14,6 +14,8 @@ export function withSource(url: string, source: string): string {
   return target.href;
 }
 export const LICENSE_URL = `${APP_REPOSITORY}/blob/main/LICENSE`;
+export const PRIVACY_URL = `${APP_REPOSITORY}/blob/main/README.md#privacy`;
+export const NOTICES_URL = `${APP_REPOSITORY}/blob/main/NOTICE`;
 export const IOS_APP_STORE_URL = "https://apps.apple.com/in/app/openbot/id6803387923";
 export const ANDROID_APK_URL = `${APP_REPOSITORY}/releases/download/android-v1.5.0/OpenBot.apk`;
 

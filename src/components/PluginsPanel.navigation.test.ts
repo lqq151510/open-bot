@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Bot, InstanceInfo } from "@/state/store";
 import { api } from "@/state/store";
+import { setLocale } from "@/lib/i18n";
 
 // PluginsPanel's own state, seeded by call order: effects never run under server rendering, so the catalog is placed as
 // a finished fetch would leave it.
@@ -431,6 +432,44 @@ describe("Apps pop-up", () => {
     expect(tile.find((node) => node.props["data-app-connection-action"] === "gmail")!.props.children).toBe("Add account");
     expect(html).toContain('aria-label="Reconnect work to Gmail"');
     expect(html).not.toContain('aria-label="Reconnect personal to Gmail"');
+  });
+
+  it("reconnects the selected Google account without deleting its existing permissions and explains an incomplete grant", async () => {
+    vi.useFakeTimers();
+    const page = { opener: {}, closed: false, location: { replace: vi.fn() }, close: vi.fn() };
+    vi.stubGlobal("window", { open: () => page });
+    const slug = "googledocs";
+    const original = { id: "ca_old", alias: "work", status: "MISSING_PRODUCT_PERMISSION" };
+    const working = { id: "ca_home", status: "ACTIVE" };
+    const before = { connected: true, status: "ACTIVE", accounts: [working, original] };
+    fixture.overrides.set(CARDS, [{ ...card(slug), label: "Google Docs" }]);
+    fixture.overrides.set(STATUS, { [slug]: before });
+    vi.mocked(api).mockReset();
+    try {
+      setLocale("zh-CN");
+      const shown = render();
+      expect(shown.html).toContain("这个账号缺少 Google Docs 的权限");
+      expect(shown.html).not.toContain("missing_product_permission");
+      const reconnect = shown.nodes.find(node => node.props["aria-label"] === "重新连接 work 到 Google Docs")!;
+      vi.mocked(api).mockResolvedValueOnce({ url: "https://connect.composio.dev/test", accountId: "ca_requested" });
+      (reconnect.props.onClick as () => void)();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.mocked(api).mock.calls).toEqual([[`/api/connectors/${slug}/authorize`, {
+        method: "POST", body: JSON.stringify({ reconnectAccountId: original.id }),
+      }]]);
+      const others = [...before.accounts, { id: "ca_another_window", status: "ACTIVE" }];
+      vi.mocked(api).mockResolvedValue({ services: { [slug]: { ...before, accounts: others } } });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(fixture.track).not.toHaveBeenCalled();
+      vi.mocked(api).mockResolvedValue({ services: { [slug]: { ...before, accounts: [...others, { id: "ca_requested", status: "MISSING_PRODUCT_PERMISSION" }] } } });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(fixture.track.mock.calls).toEqual([["connector_connect", { app: slug, result: "failed" }]]);
+      expect(render().html).toContain("请重新连接，并在 Google 授权页勾选该产品的权限");
+    } finally {
+      setLocale("en");
+      vi.mocked(api).mockReset();
+      vi.useRealTimers();
+    }
   });
 
   it("shows the required alias form for mixed active and unfinished accounts", async () => {

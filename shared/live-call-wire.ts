@@ -41,6 +41,10 @@ export interface LiveCallRecord {
   /** whole seconds: OpenAI usage seconds when given, else wall clock */
   seconds: number;
   endReason: LiveEndReason;
+  /** The caller chose to keep text from this call in this conversation. */
+  transcriptKept?: true;
+  /** One or more pages could not be saved. */
+  transcriptIncomplete?: true;
   /** only when LLM thread titles are on and the engine can generateText */
   title?: string;
 }
@@ -69,4 +73,10 @@ export interface LiveSettings {
   voiceLanguage: "auto" | "en" | "zh";
   readTypedReplies: boolean;
   idleMinutes: number;
+}
+
+export interface LiveTranscriptPage {
+  page: number;
+  pages: number;
+  text: string;
 }

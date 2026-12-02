@@ -1,11 +1,11 @@
 import { useCallback, useId, useState } from "react";
 
-import { LIVE_VOICE_OPTIONS } from "../../shared/live-call";
+import { LiveVoicePicker } from "./LiveVoicePicker";
 import { t } from "@/lib/i18n";
 import { liveDisclosure } from "@/lib/call-mode";
 import { api, useStore, type ConfigStatus } from "@/state/store";
 import type { LiveSettings } from "../../shared/wire";
-import { setLivePlaybackRate } from "@/lib/live-call-media";
+import { LiveSpeedSlider } from "./LiveSpeedSlider";
 import { LiveKeySetup } from "./LiveKeySetup";
 import { LiveProviderSettings } from "./LiveProviderSettings";
 import { KeysLink } from "./keys/KeysLink";
@@ -22,11 +22,9 @@ export function LiveCallSettings({ onClose }: { onClose: () => void }) {
   const typedHintId = useId();
   // Stable, so this callback ref runs once when the popover mounts, not on every save.
   const focusOnOpen = useCallback((dialog: HTMLDivElement | null) => {
-    dialog?.querySelector<HTMLElement>("select, input, button")?.focus();
+    dialog?.querySelector<HTMLElement>("summary, select, input, button")?.focus();
   }, []);
   const azure = live.provider === "azure";
-  const voice = live.voice || "marin";
-  const known = LIVE_VOICE_OPTIONS.some((option) => option.id === voice);
 
   const save = async (patch: Partial<Pick<LiveSettings, "voice" | "voiceSpeed" | "voiceLanguage" | "readTypedReplies" | "idleMinutes">>) => {
     setSaving(true);
@@ -34,7 +32,6 @@ export function LiveCallSettings({ onClose }: { onClose: () => void }) {
     try {
       const body = await api<{ live: LiveSettings }>("/api/live/settings", { method: "PATCH", body: JSON.stringify(patch) });
       if (state.config) dispatch({ type: "configStatus", config: { ...state.config, live: body.live } });
-      if (patch.voiceSpeed !== undefined) setLivePlaybackRate(body.live.voiceSpeed);
     } catch (saveError) {
       setError(saveError instanceof Error ? saveError.message : String(saveError));
     } finally {
@@ -71,24 +68,11 @@ export function LiveCallSettings({ onClose }: { onClose: () => void }) {
       }}
     >
       <LiveProviderSettings />
-      <label className="flex items-center justify-between gap-2">
-        <span className="text-ink-secondary">{t("call.live.voice")}</span>
-        <Select
-          size="sm"
-          value={voice}
-          disabled={saving}
-          onChange={(event) => void save({ voice: event.target.value })}
-        >
-          {!known && <option value={voice}>{voice}</option>}
-          {LIVE_VOICE_OPTIONS.map((option) => <option key={option.id} value={option.id}>{option.label}</option>)}
-        </Select>
-      </label>
+      <LiveVoicePicker value={live.voice} disabled={saving} onSelect={(voice) => void save({ voice })} />
       <div className="-mt-2 text-[12px] text-ink-tertiary">{t("call.live.voiceNext")}</div>
       <label className="flex items-center justify-between gap-2">
         <span className="text-ink-secondary">{t("call.live.speed")}</span>
-        <Select size="sm" value={live.voiceSpeed} disabled={saving} onChange={(event) => void save({ voiceSpeed: Number(event.target.value) })}>
-          {[0.75, 1, 1.25, 1.5].map((speed) => <option key={speed} value={speed}>{speed}x</option>)}
-        </Select>
+        <LiveSpeedSlider value={live.voiceSpeed} disabled={saving} onCommit={(voiceSpeed) => void save({ voiceSpeed })} />
       </label>
       <label className="flex items-center justify-between gap-2">
         <span className="text-ink-secondary">{t("call.live.language")}</span>

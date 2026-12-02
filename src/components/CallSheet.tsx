@@ -1,4 +1,4 @@
-import { useMemo, useRef, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { AudioLines, Check, Minus, X } from "lucide-react";
 
@@ -8,7 +8,8 @@ import { useModalDialog } from "@/hooks/use-modal-dialog";
 import { callConversation, type CallConversationEntry, type CallRecordLine } from "@/lib/call-record";
 import { intlLocale, t } from "@/lib/i18n";
 import { activityStepLabel } from "@/lib/live-activity";
-import type { Message } from "@/state/store";
+import type { LiveTranscriptPage } from "../../shared/live-call-wire";
+import { api, type Message } from "@/state/store";
 import { approvalCardOutcome, toolLabel } from "./ApprovalCard";
 import { ChatMarkdown } from "./ChatMarkdown";
 import { WorkingDots } from "./WorkingIndicator";
@@ -135,7 +136,8 @@ export function CallSheet({ message, transcript, botName, threadId, busy, partia
         </header>
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
           {partial && <p className="mb-3 text-center text-[12px] text-ink-tertiary">{t("chat.callRecord.partial")}</p>}
-          {blocks.length === 0 ? (
+          {call.transcriptKept && threadId && <TranscriptPages key={call.callId} threadId={threadId} botId={call.botId} callId={call.callId} />}
+          {blocks.length === 0 && !call.transcriptKept ? (
             <p className="py-10 text-center text-[13px] text-ink-secondary">{t("chat.callSheet.empty")}</p>
           ) : (
             <div className="flex flex-col gap-2.5">
@@ -144,11 +146,40 @@ export function CallSheet({ message, transcript, botName, threadId, busy, partia
           )}
         </div>
         <footer className="border-t border-hairline/40 px-5 py-3 text-[12px] text-ink-tertiary">
-          {t("chat.callSheet.kept", { name: botName })}
+          {call.transcriptIncomplete ? t("chat.callSheet.transcriptIncomplete") : call.transcriptKept ? t("chat.callSheet.transcriptKept") : t("chat.callSheet.kept", { name: botName })}
         </footer>
       </div>
     </div>,
     document.body,
+  );
+}
+
+function TranscriptPages({ botId, threadId, callId }: { botId: string; threadId: string; callId: string }) {
+  const [number, setNumber] = useState(1);
+  const [retry, setRetry] = useState(0);
+  const [result, setResult] = useState<{ number: number; page: LiveTranscriptPage | null; failed?: true }>();
+  useEffect(() => {
+    const controller = new AbortController();
+    const query = new URLSearchParams({ botId, threadId, callId, page: String(number) });
+    void api<{ page: LiveTranscriptPage | null }>(`/api/live/transcript?${query}`, { signal: controller.signal }).then(
+      ({ page }) => { if (!controller.signal.aborted) setResult({ number, page }); },
+      () => { if (!controller.signal.aborted) setResult({ number, page: null, failed: true }); },
+    );
+    return () => controller.abort();
+  }, [botId, threadId, callId, number, retry]);
+  if (result?.number !== number) return <p role="status">{t("history.loading")}</p>;
+  if (result.failed) return <button type="button" onClick={() => { setResult(undefined); setRetry(retry + 1); }}>{t("settings.profile.retry")}</button>;
+  const { page } = result;
+  if (!page) return <p className="text-[13px] text-ink-secondary">{t("chat.callSheet.noTranscript")}</p>;
+  return (
+    <section className="mb-4">
+      {page.pages > 1 && <nav className="mb-2 flex items-center gap-3 text-[12px] text-ink-secondary">
+        <button type="button" disabled={number === 1} onClick={() => setNumber(number - 1)} className="disabled:opacity-40">{t("inbox.action.previous")}</button>
+        <span aria-live="polite">{number} / {page.pages}</span>
+        <button type="button" disabled={number === page.pages} onClick={() => setNumber(number + 1)} className="disabled:opacity-40">{t("inbox.action.next")}</button>
+      </nav>}
+      <p className="whitespace-pre-wrap break-words text-[13px] leading-relaxed">{page.text}</p>
+    </section>
   );
 }
 

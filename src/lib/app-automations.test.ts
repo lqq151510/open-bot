@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { AppTrigger } from "@/lib/app-triggers";
 import type { OptionCardData } from "@/state/store";
 import type { RoutineRun } from "@/lib/routines";
-import { attemptLine, skippedToday } from "./app-automations";
+import { appWaitingLine, attemptLine, skippedToday } from "./app-automations";
 import { applyAppTriggerFrame, applyAppTriggerSnapshot } from "./app-triggers";
 import { automationFor, automationSentence, automationsFrom, automationStatus, cardAutomation, statusLine } from "./automations";
 
@@ -41,7 +41,10 @@ describe("an app-event automation in plain words", () => {
     expect(automationSentence(hook!, "Scout")).toBe("When your sales form sends something, Scout drafts a follow-up");
   });
 
-  it("says it checks every 15 minutes and waits for the first email, then shows the last run", () => {
+  it("leaves cadence off the chat receipt and keeps it in the management status", () => {
+    expect(appWaitingLine(trigger())).toBe("Waiting for the first email");
+    expect(appWaitingLine(trigger({ delivery: "instant", event: "SLACK_X" }))).toBe("Waiting for the first one");
+    expect(appWaitingLine(trigger({ lastEventAt: NOW }))).toBe("");
     expect(statusLine(automation(), NOW)).toBe("On · checks every 15 minutes · waiting for the first email");
     expect(statusLine(automation({ lastEventAt: NOW - 60_000 }, [run("completed", NOW - 60_000)]), NOW)).toMatch(/^On · last ran today .+ · checks every 15 minutes$/);
     expect(statusLine(automation({ delivery: "instant", event: "SLACK_X" }), NOW)).toBe("On · waiting for the first one");

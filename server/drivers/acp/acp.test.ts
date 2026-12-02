@@ -2337,6 +2337,16 @@ describe("ACP turns (fake CLI)", () => {
       expect(replies).toEqual([expect.objectContaining({ text: quoted })]);
       expect(errors).toEqual([]);
     });
+
+    it("stops on a structured context-overflow reply without publishing the provider's diagnostic", async () => {
+      const canary = "fixture-only provider context";
+      const reply = `502 ${JSON.stringify({ error: { code: "context_length_exceeded", message: canary } })}`;
+      const { done, replies, errors } = await turn("t-error-context", reply);
+      expect(done).toMatchObject({ ok: false, stopReason: "context_overflow" });
+      expect(replies).toEqual([]);
+      expect(errors).toEqual([expect.objectContaining({ text: expect.objectContaining({ key: "chat.notice.contextOverflow" }) })]);
+      expect(JSON.stringify(errors)).not.toContain(canary);
+    });
   });
 
   it("names the AI, never its internal id, when it exits before answering", async () => {
@@ -2747,6 +2757,17 @@ describe("ACP turns (fake CLI)", () => {
       const errors = recorder.events.filter((e) => e.type === "runtime.error" && e.turnId === ack.turnId);
       return { completed, errors };
     };
+
+    it("ends on context overflow returned by session/prompt without startup recovery", async () => {
+      const canary = "fixture-only provider context";
+      refuse(`HTTP 503 context_length_exceeded: ${canary}`);
+      await create(GrokAgentDriver);
+      const { completed, errors } = await failed("t-grok-context-overflow");
+      expect(completed).toMatchObject({ ok: false, stopReason: "context_overflow" });
+      expect(errors).toEqual([expect.objectContaining({ text: expect.objectContaining({ key: "chat.notice.contextOverflow" }) })]);
+      expect(JSON.stringify(errors)).not.toContain(canary);
+      expect(recorder.events).not.toContainEqual(expect.objectContaining({ type: "turn.retrying" }));
+    });
 
     it("names a Grok account out of credits, with Grok's own reason, as the account failure it is", async () => {
       // what Cloud routine runs recorded, as far as the aggregate kept it

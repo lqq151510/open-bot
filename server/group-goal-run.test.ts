@@ -203,6 +203,17 @@ describe("one goal-run loop for a room and a one-on-one chat", () => {
     expect(goal.finished).toEqual([{ status: "failed", detail: "Solo could not complete the coordination step — exit 1." }]);
   });
 
+  it.each([
+    "context_overflow",
+    "This conversation exceeds the model's context window. No tool calls were seen before it stopped.",
+  ])("blocks a goal when its provider refused the context (%s)", async (stopReason) => {
+    const goal = goalRun({ solo: true, steps: [{ ran: true, replyText: "", outcome: "provider_failed", stopReason }] });
+    await goal.done;
+    expect(goal.calls).toHaveLength(1);
+    expect(goal.progress.join(" ")).not.toContain("retrying");
+    expect(goal.finished).toEqual([expect.objectContaining({ status: "blocked", detail: expect.stringContaining("Shorten the input") })]);
+  });
+
   it("never takes a reply without a valid marker as done", async () => {
     const goal = goalRun({ solo: true, steps: [settled("All done, trust me.")] });
     await goal.done;

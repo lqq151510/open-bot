@@ -20,6 +20,7 @@ import {
   readMemoryFile,
   readMemoryTopic,
   searchMemoryFiles,
+  setMemoryLogRooms,
   syncMemoryIndex,
   workspaceDir,
   workspaceLocationsPrompt,
@@ -719,6 +720,31 @@ describe("workspace", () => {
     expect(memorySystemPrompt(BOT, { enabled: false, now })).toBe("");
     expect(MEMORY_MAX_LINES).toBe(200);
     expect(MEMORY_MAX_BYTES).toBe(24_000);
+  });
+
+  it("rechecks room log sources for prompt excerpts and indexed search after an audience or name changes", () => {
+    const now = new Date(), room = "original-room";
+    const rooms = new Map([[room, "Garden"]]);
+    appendMemoryLog(BOT, "legacy-only\n```\nsecret continuation\n```", { now, source: 'room "Garden"' });
+    setMemoryLogRooms(() => rooms);
+    try {
+      appendMemoryLog(BOT, "orchardworker", { now, roomId: room, source: 'room "Garden"' });
+      appendMemoryLog(BOT, "directnote", { now, source: 'chat "Work"' });
+      expect(memorySystemPrompt(BOT, { now })).toContain('from room "Garden" · orchardworker');
+      expect(searchMemoryFiles(BOT, "orchardworker")[0]?.snippet).toContain("Garden");
+      rooms.set(room, "Orchard");
+      expect(memorySystemPrompt(BOT, { now })).toContain('from room "Orchard" · orchardworker');
+      expect(searchMemoryFiles(BOT, "orchardworker")[0]?.snippet).toContain("Orchard");
+      rooms.delete(room);
+      rooms.set("unrelated-room", "Garden");
+      const prompt = memorySystemPrompt(BOT, { now });
+      expect(prompt).toContain("directnote");
+      for (const hidden of ["orchardworker", "legacy-only", "secret continuation", "Garden"]) expect(prompt).not.toContain(hidden);
+      expect(searchMemoryFiles(BOT, "orchardworker")).toEqual([]);
+      expect(searchMemoryFiles(BOT, "continuation")).toEqual([]);
+      expect(searchMemoryFiles(BOT, "directnote")).toHaveLength(1);
+      expect(readMemoryLog(BOT, `${memoryDate(now)}.md`)).toContain("orchardworker");
+    } finally { setMemoryLogRooms(() => undefined); }
   });
 
   it("opts concurrent agents into targeted memory updates while retaining legacy guidance", () => {

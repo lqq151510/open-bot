@@ -25,6 +25,7 @@ import {
   validateConnectorGrants,
 } from "./composio.ts";
 import { forgetProjectAuthConfigs } from "./composio-project.ts";
+import { productReconnectAlias } from "./composio-account-state.ts";
 import {
   CONNECTOR_ALLOWED_TOOLS_ENV,
   CONNECTOR_SERVICE_SLUGS_ENV,
@@ -37,6 +38,17 @@ import { EMAIL_READ_TOOL_NAMES, EMAIL_SLUG } from "../shared/email.ts";
 let api: Server;
 it("lists exactly the curated apps product analytics may name, in the same order", () => {
   expect(CURATED_SLUGS).toEqual([...CURATED_CONNECTOR_SLUGS]);
+});
+
+it("chooses a readable unused repair alias without splitting a long label", () => {
+  const work = { id: "ca_docs", status: "MISSING_PRODUCT_PERMISSION", alias: "Work" };
+  const old = { id: "ca_old", status: "EXPIRED", alias: "work (2)" };
+  expect(productReconnectAlias("googledocs", work, [work, old])).toBe("Work (3)");
+  expect(productReconnectAlias("googlesheets", undefined, [])).toBe("Google Sheets (2)");
+  expect(productReconnectAlias("googleslides", { ...work, alias: "Bad\nname" }, [])).toBe("Google Slides (2)");
+  const alias = "x".repeat(59) + "🌼zz";
+  const short = productReconnectAlias("googledocs", { ...work, alias }, []);
+  expect(short).toBe("x".repeat(59) + " (2)");
 });
 
 it("only sends Session MCP credentials over HTTPS or loopback HTTP", () => {
@@ -67,14 +79,18 @@ const calls: Array<{
 let malformedConnectedAccounts = false;
 let connectedAccountsUnavailable = false;
 let emptyConnectedAccounts = false;
-let connectedAccountsOverride: Array<{ id: string; alias?: string; status?: string; toolkit: { slug: string } }> | null = null;
+type AccountFixture = { id: string; alias?: string; status?: string; toolkit: { slug: string }; state?: unknown; requested_scopes?: string[] };
+let connectedAccountsOverride: AccountFixture[] | null = null;
+let sessionToolkitsOverride: Array<{ slug: string; connected_account: { id: string; status: string } }> | null = null;
+let authorizationAccountId: unknown;
+let refusedRepairAlias = false;
 // The grant editor's tools/list fixture: null keeps the legacy one-frame
 // {source:"broker"} answer the relayMcp tests assert on.
 let brokerMcpTools: Array<{ name: string; description?: string }> | null = null;
 let brokerToolsListFail = false;
 // What /broker/v1/connectors/connected serves; null falls back to github
 // only, the state the existing validation tests were written against.
-let brokerConnectedServicesBody: { services: Record<string, { connected: boolean; status: string }> } | null = null;
+let brokerConnectedServicesBody: { services: Record<string, { connected: boolean; status: string; accounts?: Omit<AccountFixture, "toolkit">[] }> } | null = null;
 let brokerConnectedServicesFail = false;
 // What /broker/v1/catalog serves; null falls back to github only.
 let brokerCatalogBody: { items: Array<{ slug: string; name: string }> } | null = null;
@@ -96,6 +112,10 @@ beforeAll(async () => {
       apiKey: String(req.headers["x-api-key"] ?? ""),
       transportSessionId: String(req.headers["mcp-session-id"] ?? ""),
     });
+    if (refusedRepairAlias && req.method === "POST" && (url.pathname.endsWith("/link") || url.pathname.endsWith("/authorize"))) {
+      res.writeHead(409, { "content-type": "application/json" });
+      return res.end(JSON.stringify({ error: "Account alias already exists" }));
+    }
 
     if (url.pathname.startsWith("/broker/")) {
       // c/d/e/f/8/9 back the cache-identity tests; b stays invalid so a token
@@ -112,7 +132,7 @@ beforeAll(async () => {
           ]),
         );
         res.writeHead(200, { "content-type": "application/json" });
-        return res.end(JSON.stringify({ services }));
+        return res.end(JSON.stringify(brokerConnectedServicesBody ?? { services }));
       }
       if (req.method === "GET" && url.pathname === "/broker/v1/connectors/connected") {
         if (brokerConnectedServicesFail) {
@@ -126,7 +146,7 @@ beforeAll(async () => {
       }
       if (req.method === "POST" && url.pathname.endsWith("/authorize")) {
         res.writeHead(200, { "content-type": "application/json" });
-        return res.end(JSON.stringify({ url: "https://connect.composio.dev/managed" }));
+        return res.end(JSON.stringify({ url: "https://connect.composio.dev/managed", accountId: authorizationAccountId }));
       }
       if (req.method === "DELETE" && url.pathname.startsWith("/broker/v1/connectors/")) {
         res.writeHead(200, { "content-type": "application/json" });
@@ -330,6 +350,7 @@ beforeAll(async () => {
     }
     if (req.method === "GET" && url.pathname.endsWith("/toolkits")) {
       res.writeHead(200, { "content-type": "application/json" });
+      if (sessionToolkitsOverride) return res.end(JSON.stringify({ items: sessionToolkitsOverride }));
       if (url.searchParams.get("cursor") === "toolkits-page-2") {
         return res.end(JSON.stringify({
           items: [
@@ -389,7 +410,7 @@ beforeAll(async () => {
         }));
       }
       res.writeHead(201, { "content-type": "application/json" });
-      return res.end(JSON.stringify({ redirect_url: `https://connect.composio.dev/link/${body.toolkit}` }));
+      return res.end(JSON.stringify({ redirect_url: `https://connect.composio.dev/link/${body.toolkit}`, connected_account_id: authorizationAccountId }));
     }
     if (req.method === "DELETE" && url.pathname.startsWith("/api/v3.1/connected_accounts/ca_")) {
       res.writeHead(200, { "content-type": "application/json" });
@@ -415,6 +436,77 @@ afterAll(async () => {
 describe.sequential("Composio Sessions", () => {
   // Fixtures change the project's auth configs from test to test; production reads them at most once a minute.
   beforeEach(() => forgetProjectAuthConfigs());
+
+  it.each(["project", "broker"] as const)("checks product permissions per Google account on both %s status routes", async (mode) => {
+    const cfg: AppConfig = mode === "broker" ? {} : { composio: { apiKey: "ak_test", sessionId: "trs_test", userId: "openbot_existing" } };
+    const broker = mode === "broker" ? { url: origin + "/broker", token: "a".repeat(64) } : undefined;
+    const google = "https://www.googleapis.com/auth/";
+    const partial = "MISSING_PRODUCT_PERMISSION";
+    const rows: AccountFixture[] = [];
+    const add = (slug: string, id: string, scope?: unknown) => rows.push({
+      id, toolkit: { slug }, status: "ACTIVE", alias: id, requested_scopes: [google + "documents"],
+      state: { authScheme: "OAUTH2", val: { status: "ACTIVE", scope, access_token: "private-fixture-value" } },
+    });
+    add("googledocs", "ca_docs", google + "userinfo.email " + google + "drive");
+    add("googlesheets", "ca_sheets_bad", [google + "documents"]);
+    add("googlesheets", "ca_sheets_ok", ["  " + google + "spreadsheets.readonly  "]);
+    add("googleslides", "ca_slides", google + "userinfo.email " + google + "presentations");
+    add("googlecalendar", "ca_calendar", []);
+    const slugs = [...new Set(rows.map(row => row.toolkit.slug))];
+    const states = Object.fromEntries(slugs.map(slug => [slug, {
+      connected: true, status: "ACTIVE", accounts: rows.filter(row => row.toolkit.slug === slug),
+    }]));
+    connectedAccountsOverride = rows;
+    sessionToolkitsOverride = slugs.map(slug => ({ slug, connected_account: { id: states[slug]!.accounts[0]!.id, status: "ACTIVE" } }));
+    brokerConnectedServicesBody = { services: states };
+    try {
+      for (const observed of [await connectedServices(cfg, broker), await connectionStatus(cfg, slugs, broker)]) {
+        expect(observed.googledocs).toMatchObject({ connected: false, pending: false, status: partial, accounts: [{ status: partial }] });
+        expect(observed.googlesheets).toMatchObject({ connected: true, status: "ACTIVE", accounts: [{ status: partial }, { status: "ACTIVE" }] });
+        expect(observed.googleslides?.connected).toBe(true);
+        expect(observed.googlecalendar?.connected).toBe(true);
+        expect(JSON.stringify(observed)).not.toMatch(/scope|private-fixture-value/);
+      }
+      const since = calls.length;
+      authorizationAccountId = "ca_fresh";
+      await expect(authorizeService(cfg, "googledocs", null, broker, "ca_docs")).resolves.toMatchObject({ accountId: "ca_fresh" });
+      expect(calls.at(-1)?.body.alias).toBe("ca_docs (2)");
+      await expect(authorizeService(cfg, "googledocs", null, broker, "ca_sheets_bad")).rejects.toMatchObject({ status: 409 });
+      await expect(authorizeService(cfg, "googlesheets", null, broker, "ca_sheets_ok")).rejects.toMatchObject({ status: 409 });
+      await expect(authorizeService(cfg, "googledocs", "ca_docs", broker, "ca_docs")).rejects.toMatchObject({ status: 400 });
+      if (mode === "project") {
+        connectedAccountsUnavailable = true;
+        await expect(authorizeService(cfg, "googledocs", null, broker, "ca_docs")).rejects.toThrow(/read not granted/);
+        connectedAccountsUnavailable = false;
+      }
+      expect(calls.slice(since).filter(call => call.path.endsWith("/link") || call.path.endsWith("/authorize"))).toHaveLength(1);
+      expect(calls.slice(since).some(call => call.method === "DELETE")).toBe(false);
+      const beforeConflict = calls.length;
+      refusedRepairAlias = true;
+      await expect(authorizeService(cfg, "googledocs", null, broker, "ca_docs")).rejects.toMatchObject({ status: 409 });
+      expect(calls.slice(beforeConflict).filter(call => call.method === "POST" && (call.path.endsWith("/authorize") || call.path.endsWith("/link")))).toHaveLength(1);
+      refusedRepairAlias = false;
+      authorizationAccountId = "wrong/format";
+      const legacyLink = await authorizeService(cfg, "googledocs", undefined, broker, "ca_docs");
+      expect(legacyLink).not.toHaveProperty("accountId");
+
+      for (const scope of [undefined, 17, ["REDACTED"], "http...", ["email", "[REDACTED]"], "******"]) {
+        rows[0]!.state = { authScheme: "OAUTH2", val: { status: "ACTIVE", scope } };
+        expect((await connectionStatus(cfg, ["googledocs"], broker)).googledocs?.connected).toBe(true);
+      }
+      if (mode === "broker") {
+        brokerConnectedServicesBody = { services: { googledocs: { connected: true, status: partial, accounts: [{ id: "ca_docs", status: "ACTIVE" }] } } };
+        expect((await connectionStatus(cfg, ["googledocs"], broker)).googledocs).toMatchObject({ connected: false, status: partial, accounts: [{ status: partial }] });
+      }
+    } finally {
+      authorizationAccountId = undefined;
+      refusedRepairAlias = false;
+      connectedAccountsUnavailable = false;
+      connectedAccountsOverride = null;
+      sessionToolkitsOverride = null;
+      brokerConnectedServicesBody = null;
+    }
+  });
 
   it("rejects broker URL components and invalid tokens from the environment", () => {
     process.env.OMB_COMPOSIO_BROKER_TOKEN = "a".repeat(64);

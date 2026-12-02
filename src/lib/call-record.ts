@@ -1,3 +1,4 @@
+import { wantsReplyInChat } from "../../shared/live-call";
 import type { Message } from "@/state/store";
 import { isToolStep } from "@/lib/activity-runs";
 
@@ -65,4 +66,16 @@ function callRecordLine(message: Message): CallRecordLine | null {
 export function callRecordIsPartial(transcript: readonly Message[], call: { startedAt: number }, hasMore: boolean): boolean {
   const oldest = transcript[0];
   return hasMore && oldest !== undefined && oldest.at > call.startedAt;
+}
+
+
+export function writtenCallRequest(messages: readonly Message[], reply: Message): string | undefined {
+  let request: Message | undefined;
+  if (reply.requestMessageId) request = messages.find((message) => message.id === reply.requestMessageId);
+  else {
+    for (let i = messages.indexOf(reply) - 1; i >= 0; i--) {
+      if (messages[i]?.role === "user") { request = messages[i]; break; }
+    }
+  }
+  return request?.role === "user" && wantsReplyInChat(request.text ?? "") ? request.id : undefined;
 }

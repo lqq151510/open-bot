@@ -330,6 +330,9 @@ describe("shared sentences", () => {
     expect(TRIGGER_PROMPT).toContain("set it up with trigger action=create in this turn");
     expect(TRIGGER_PROMPT).toContain("Do not ask for confirmation");
     expect(TRIGGER_PROMPT).toContain("Edit, Pause and Undo");
+    expect(TRIGGER_PROMPT).toContain("always call trigger_info action=list and answer from its current results");
+    expect(TRIGGER_PROMPT).toContain("say what it watches and omit the check interval");
+    expect(TRIGGER_PROMPT).toContain("offer a scheduled mail check");
     expect(TRIGGER_PROMPT).toContain("use wait_until instead of staying busy or making a short-interval routine");
     expect(TRIGGER_PROMPT).toContain("give follow_up only when they asked for something to be done at that moment");
     expect(TRIGGER_PROMPT).not.toMatch(/pending|explicitly asks/);
@@ -340,7 +343,14 @@ describe("shared sentences", () => {
 
 describe("composioSystemPrompt", () => {
   it("keeps the generic all-tools sentence for legacy bots, with the app tools every engine offers by name", () => {
-    expect(composioSystemPrompt(undefined)).toBe(`${COMPOSIO_PROMPT} Gmail and Google Calendar, when connected, have tools of their own: call gmail.search_emails, gmail.read_email, gmail.read_email_thread, gmail.create_draft, gmail.list_drafts, gmail.read_draft and gmail.update_draft, and googlecalendar.list_events and googlecalendar.list_calendars directly (your engine may show them behind its own prefix, with _ for the dot), and use the composio tools for everything else. Draft requests never authorize sending. Revisions update the existing draft ID; creation always makes another draft. If an action fails or accidentally sends, report that fact accurately; a later draft does not undo a send`);
+    expect(composioSystemPrompt(undefined)).toContain(`${COMPOSIO_PROMPT} Gmail and Google Calendar, when connected, have tools of their own: call gmail.search_emails, gmail.read_email, gmail.read_email_thread, gmail.create_draft, gmail.list_drafts, gmail.read_draft and gmail.update_draft, and googlecalendar.list_events and googlecalendar.list_calendars directly (your engine may show them behind its own prefix, with _ for the dot), and use the composio tools for everything else. Draft requests never authorize sending. Revisions update the existing draft ID; creation always makes another draft. If an action fails or accidentally sends, report that fact accurately; a later draft does not undo a send`);
+  });
+
+  it("points owners to the outgoing draft card's Send menu for Gmail or Slack", () => {
+    for (const app of ["", "gmail", "slack"]) {
+      expect(composioSystemPrompt(app ? { [app]: { tools: "*" } } : undefined)).toContain("menu next to Send on an outgoing draft card in their private chat, then Disable drafts for Bot");
+    }
+    expect(composioSystemPrompt({ github: { tools: "*" } })).not.toContain("Disable drafts for Bot");
   });
 
   it("names the app tools of only the apps a bot was granted", () => {

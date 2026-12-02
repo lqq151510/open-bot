@@ -431,6 +431,50 @@ describe("bots set up before levels", () => {
   });
 });
 
+describe("sharing a personal bot with the team", () => {
+  it.each(["access", "visibility"] as const)("pauses only the owner's personal routines on the %s route and tells only that owner once", async (route) => {
+    const own = await as("ada", "POST", "/api/bots", { name: `Private planning (${route})`, reportsTo: BOB.email, visibility: { people: [BOB.email] } });
+    expect(own.status, JSON.stringify(own.body)).toBe(201);
+    const bot = own.body.bot as Bot;
+    const opened = await as("bob", "POST", `/api/bots/${bot.id}/tasks`, { title: "My planning chat", select: false });
+    expect(opened.status, JSON.stringify(opened.body)).toBe(201);
+    const thread = opened.body.task.threadId as string;
+    const notice = "because it was shared with the team";
+    const messages = (who: string, threadId: string) => as(who, "GET", `/api/threads/${threadId}/messages?limit=50`);
+    const notices = async () => ((await messages("bob", thread)).body.messages as Array<{ text?: string }>).filter((line) => line.text?.includes(notice));
+    const routine = async (who: string, name: string, resultsThreadId: string) => {
+      const response = await as(who, "POST", "/api/routines", { botId: bot.id, name, prompt: "Prepare the planning report.", resultsThreadId,
+        schedule: { type: "interval", everyMinutes: 60, anchorAt: Date.now() + 6 * 60 * 60_000 } });
+      expect(response.status, JSON.stringify(response.body)).toBe(201);
+      return response.body.routine.id as string;
+    };
+    const personal = await routine("bob", "My own planning", thread);
+    const groupVisible = await routine("ada", "Team report", bot.threadId);
+    const enabled = async (id: string) => ((await as("bob", "GET", "/api/routines")).body.routines as Array<{ id: string; enabled: boolean }>).find((row) => row.id === id)?.enabled;
+
+    expect((await share("ada", bot.id, { everyone: "none", people: { [EVE.email]: "view" } })).status).toBe(200);
+    expect(await enabled(personal)).toBe(true);
+    expect(await notices()).toEqual([]);
+    expect((await share("eve", bot.id, { everyone: "chat", people: {} })).status).toBe(403);
+    expect(await enabled(personal)).toBe(true);
+
+    const shareWithTeam = () => route === "access"
+      ? share("ada", bot.id, { everyone: "chat", people: {} })
+      : as("ada", "PATCH", `/api/bots/${bot.id}`, { visibility: "everyone" });
+    expect((await shareWithTeam()).status).toBe(200);
+    expect(await enabled(personal)).toBe(false);
+    expect(await enabled(groupVisible)).toBe(true);
+    expect((await notices()).map((line) => line.text)).toEqual([`I paused your personal routines for ${bot.name} because it was shared with the team.`]);
+    expect((await shareWithTeam()).status).toBe(200);
+    expect(await notices()).toHaveLength(1);
+    expect([403, 404]).toContain((await messages("eve", thread)).status);
+    expect([403, 404]).toContain((await messages("ada", thread)).status);
+    const teamChat = await messages("eve", bot.threadId);
+    expect(teamChat.status).toBe(200);
+    expect(JSON.stringify(teamChat.body)).not.toContain(notice);
+  });
+});
+
 describe("asking to chat", () => {
   type Row = { id: string; kind: string; tab: string; text: string; card?: { requestId?: string; accessRequest?: { botId: string; email: string }; answered?: string; answeredText?: string } };
   const inbox = async (who: string) => (await as(who, "GET", "/api/inbox")).body as { threadId: string; rows: Row[] };

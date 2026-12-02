@@ -66,9 +66,9 @@ const ACTION_TITLE: Record<AppTriggerRequestOperation["action"], string> = {
   delete: "Automation deleted",
 };
 
-type Described = Pick<AppTrigger, "app" | "event" | "eventName" | "accountLabel" | "filter" | "delivery">;
+type Described = Pick<AppTrigger, "app" | "event" | "eventName" | "accountLabel" | "filter">;
 
-/** When it fires, in English for the model: "When an email arrives in Gmail (sales) from acme.com (it checks every 15 minutes)". */
+/** What the automation watches, in English for the model. */
 export function appWhenText(trigger: Described): string {
   const filter = trigger.filter ?? {};
   const details = [filter.from && `from ${filter.from}`, filter.subject && `about “${filter.subject}”`, filter.label && `labeled ${filter.label}`, filter.text && `mentioning “${filter.text}”`]
@@ -77,7 +77,7 @@ export function appWhenText(trigger: Described): string {
   const when = trigger.event === "GMAIL_NEW_GMAIL_MESSAGE"
     ? `When an email arrives in Gmail${account}`
     : `When “${trigger.eventName}” happens in ${appLabel(trigger.app)}${account}`;
-  return `${when}${details ? ` ${details}` : ""}${trigger.delivery === "poll" ? " (it checks every 15 minutes)" : ""}`;
+  return `${when}${details ? ` ${details}` : ""}`;
 }
 
 /** What the card and the tool result say it does; the app shows its own translated sentence. */

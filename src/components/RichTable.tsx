@@ -19,6 +19,7 @@ export interface RichTableProps {
   expanded?: boolean;
   direction?: "rtl" | "ltr";
   headless?: boolean;
+  sheetPanel?: { id: string; labelledBy: string; tabs: ReactNode };
   /** Simple mode draws a reply's table as a card; a table inside a card of its own (a widget) opts out. */
   card?: boolean;
 }
@@ -52,7 +53,7 @@ const SMALL_TABLE_ROWS = 8;
  * always shown and its buttons keep 40px targets, give it a band of its own. */
 const TABLE_CARD = "group/table relative w-full overflow-hidden rounded-[24px] bg-composer text-ink shadow-[0_0_0_0.5px_var(--color-composer-ring),0_2px_8px_rgb(28_28_28/0.035)] touch:pt-11";
 
-export function RichTable({ columns, rows, name = t("table.title"), expanded = false, direction = "ltr", headless = false, card: asCard = true }: RichTableProps) {
+export function RichTable({ columns, rows, name = t("table.title"), expanded = false, direction = "ltr", headless = false, card: asCard = true, sheetPanel }: RichTableProps) {
   const simple = !useAdvancedMode();
   const [query, setQuery] = useState("");
   const deferredQuery = useDeferredValue(query);
@@ -63,6 +64,7 @@ export function RichTable({ columns, rows, name = t("table.title"), expanded = f
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const values = useMemo(() => rows.map((row) => row.map((cell) => cell.text)), [rows]);
   const order = useMemo(() => tableRowOrder(values, deferredQuery, sort), [values, deferredQuery, sort]);
+  useEffect(() => { setQuery(""); setSort(null); setCopyState("idle"); }, [sheetPanel?.labelledBy]);
   useEffect(() => {
     if (copyState === "idle") return;
     const timer = setTimeout(() => setCopyState("idle"), 2500);
@@ -110,6 +112,8 @@ export function RichTable({ columns, rows, name = t("table.title"), expanded = f
   const surface = (large: boolean) => {
     if (simple && asCard && !large) return card();
     const small = !large && rows.length <= SMALL_TABLE_ROWS;
+    const viewport = <TableViewport columns={columns} rows={rows} order={order} name={name} wrap={wrap} large={large} sort={sort} direction={direction} headless={headless}
+      look={simple ? "quiet" : "panel"} onSort={sortBy} />;
     const actions = <>
         {!small && <button type="button" className="table-action" aria-label={t("table.wrap")} title={t("table.wrap")} aria-pressed={wrap} onClick={() => setWrap(!wrap)}><WrapText size={14} /></button>}
         <button type="button" className="table-action" aria-label={t("table.copy")} title={t("table.copy")} onClick={() => void copy()}>{copyState === "copied" ? <Check size={14} /> : <Copy size={14} />}</button>
@@ -118,12 +122,12 @@ export function RichTable({ columns, rows, name = t("table.title"), expanded = f
     </>;
     return (
     <div className={cn("rich-table w-fit min-w-[min(100%,var(--chat-prose-max))] max-w-full overflow-hidden rounded-xl border border-hairline/50 text-ink", simple ? "bg-composer" : "bg-panel")} dir="ltr">
-      {!small && <div className="flex flex-wrap items-center gap-1 border-b border-hairline/40 px-2 py-1.5">
+      {!small && <div data-table-toolbar className="flex flex-wrap items-center gap-1 border-b border-hairline/40 px-2 py-1.5">
+        {sheetPanel?.tabs}
         {search("flex min-w-24 flex-1 items-center gap-2 px-1 text-ink-secondary")}
         {actions}
       </div>}
-      <TableViewport columns={columns} rows={rows} order={order} name={name} wrap={wrap} large={large} sort={sort} direction={direction} headless={headless}
-        look={simple ? "quiet" : "panel"} onSort={sortBy} />
+      {sheetPanel ? <div role="tabpanel" id={sheetPanel.id} aria-labelledby={sheetPanel.labelledBy}>{viewport}</div> : viewport}
       <footer className={small
         ? "flex items-center justify-end gap-0.5 border-t border-hairline/30 px-1.5 py-1 text-[11px] text-ink-tertiary"
         : "flex flex-wrap items-center justify-between gap-2 border-t border-hairline/40 px-3 py-2 text-[11px] text-ink-secondary"}>

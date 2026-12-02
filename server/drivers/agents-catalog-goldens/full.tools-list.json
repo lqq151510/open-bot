@@ -1365,7 +1365,7 @@
     },
     {
       "name": "trigger",
-      "description": "Set up or change work that happens on its own (was create_trigger / manage_trigger): when <something happens>, a bot does <instructions>. create in this turn whenever the person describes recurring or event-based work (\"every morning send me…\", \"whenever I get an email from…\", \"when another app calls…\"); never ask for confirmation first. when=schedule runs on a time rule, cron included (call trigger_info first for relative dates: it has the authoritative time and timezone); when=app_event runs when something happens in a connected app (trigger_info action=events first; prefer it to a schedule that keeps checking); when=webhook gives an address another app sends to: the result carries its private address, so you can paste it into that app's setup yourself (never anywhere else). when=limit_reset runs when an AI's usage limit resets (\"run this when my limit resets\", or to finish work your own limit stopped). To the person these are automations: write name and instructions as they would say them. Something to do once, now, is not a trigger. update (only the fields to change), pause, resume and run_now (an app event or webhook gets a test event) act on one of the bot's routines, app events or webhooks, by its trigger_id from trigger_info. Before reporting a task finished, inspect related automations with trigger_info; pause a temporary monitor whose goal is met, then read its state back. Keep standing automations; delete_trigger deletes one only at the person's explicit request. Each applies at once; the person sees it with Edit, Pause and Undo. for_bot_id: a trigger of ANOTHER bot in your section, which keeps that bot's engine and permissions.",
+      "description": "Set up recurring or event-based work in this turn without a confirmation, or change an existing automation. schedule uses a clock rule including cron (check trigger_info for relative dates); app_event uses a connected app event (check trigger_info action=events); page_watch watches public page text in the person’s own chat; webhook gives a private address to paste only into the sending app’s setup; limit_reset waits for an AI usage reset. Use the person’s words for names and instructions. Do work that should happen now without a trigger. Read current state with trigger_info before changing or testing one. Give only changed fields to update. For completed temporary work, pause its monitor and verify it is paused. Keep standing automations, and delete only when asked. for_bot_id is for another bot in your section: its engine and permissions apply.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -1390,9 +1390,10 @@
               "schedule",
               "app_event",
               "webhook",
-              "limit_reset"
+              "limit_reset",
+              "page_watch"
             ],
-            "description": "create: schedule = on a time rule (give schedule); app_event = something happens in a connected app (give app and event); webhook = when another app calls a link; limit_reset = when an AI engine's usage limit resets."
+            "description": "create: schedule = on a time rule (give schedule); app_event = something happens in a connected app (give app and event); webhook = when another app calls a link; limit_reset = when an AI engine's usage limit resets; page_watch = public page text changes."
           },
           "name": {
             "type": "string",
@@ -1489,6 +1490,18 @@
               "type"
             ]
           },
+          "checks": {
+            "type": "array",
+            "maxItems": 2,
+            "items": {
+              "type": "string",
+              "enum": [
+                "mail",
+                "calendar"
+              ]
+            },
+            "description": "Repeating schedules: check for new Gmail messages or upcoming Google Calendar meetings with other people. Start a run only when checks find work. On update, [] removes checks."
+          },
           "webhook_event_types": {
             "type": "array",
             "maxItems": 20,
@@ -1551,6 +1564,19 @@
           "run_on_startup": {
             "type": "boolean",
             "description": "Repeating schedules only: also run once whenever OpenBot starts, for a computer often off when it is due."
+          },
+          "page_urls": {
+            "type": "array",
+            "maxItems": 3,
+            "items": {
+              "type": "string"
+            },
+            "description": "page_watch: public HTTP(S) pages."
+          },
+          "cooldown_minutes": {
+            "type": "integer",
+            "maximum": 10080,
+            "description": "page_watch: minimum minutes between reports."
           },
           "app": {
             "type": "string",

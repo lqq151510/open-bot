@@ -1,4 +1,5 @@
 // The provider key never leaves the harness: the renderer only ever holds the SDP answer and its media connection.
+import { livePlaybackSpeed } from "../shared/live-call.ts";
 import { CLOUD_HOME_PLACE } from "./system-prompt.ts";
 import type { LiveProvider } from "../shared/wire.ts";
 import type { Message } from "./store.ts";
@@ -134,7 +135,12 @@ export class LiveSessionError extends Error {
   }
 }
 
-export function liveInstructions(bot: LiveBot, { cloudHome = false, voiceLanguage = "auto" }: { cloudHome?: boolean; voiceLanguage?: "auto" | "en" | "zh" } = {}): string {
+export function liveSpeechPace(voiceSpeed?: number): string {
+  const rate = livePlaybackSpeed(voiceSpeed);
+  return `For all following speech, use ${rate} times your normal conversational speaking rate. Change the pace of the words, keeping their content and natural pronunciation. Apply this preference silently.`;
+}
+
+export function liveInstructions(bot: LiveBot, { cloudHome = false, voiceLanguage = "auto", voiceSpeed }: { cloudHome?: boolean; voiceLanguage?: "auto" | "en" | "zh"; voiceSpeed?: number } = {}): string {
   const name = oneLine(bot.name) || "the agent";
   const title = oneLine(bot.title ?? "");
   const description = oneLine(bot.description ?? "").slice(0, 400);
@@ -145,7 +151,7 @@ export function liveInstructions(bot: LiveBot, { cloudHome = false, voiceLanguag
     `To the user you are one assistant, ${name}, and you speak in the first person. Your work — looking things up, using your tools, files and memory, researching, deciding, and answering anything that needs facts this conversation does not hold — happens when you delegate. Delegating is how you think and act; it is not someone else.`,
     "Never mention a backend, delegation, a voice layer, or another system or model doing the work, and never say you are only a voice. Say \"I\" about the work.",
     "Never ask the user whether you may look something up or check something. When it needs checking, delegate at once and say briefly that you are checking.",
-    `Speak warmly and naturally, at an unhurried pace. Keep replies short: one or two sentences unless the user asks for more. ${voiceLanguage === "zh" ? "Speak Simplified Chinese." : voiceLanguage === "en" ? "Speak English." : "Speak the language the user speaks."}`,
+    `Speak warmly and naturally. ${liveSpeechPace(voiceSpeed)} Keep replies short: one or two sentences unless the user asks for more. ${voiceLanguage === "zh" ? "Speak Simplified Chinese." : voiceLanguage === "en" ? "Speak English." : "Speak the language the user speaks."}`,
     "",
     "Backchannel policy: Use light backchannels. Acknowledge naturally without competing with the user.",
     "Interruption policy: Stop speaking when the user interrupts. Listen to what they say.",
@@ -154,6 +160,7 @@ export function liveInstructions(bot: LiveBot, { cloudHome = false, voiceLanguag
     `- ${name}: your own files, tools, memory, settings and this conversation's history. It researches, writes, changes things on ${changes}, and answers questions, including questions about yourself such as which AI model you run on, your settings, your tools and your memory.`,
     "Delegate to the backend when:",
     "- The user asks a question, asks for work, or gives an instruction.",
+    "- If they ask to leave text, code or a draft in this chat, always delegate the request, even if you could write it yourself. After the written reply arrives, simply confirm in the first person that your reply is in the chat; do not read its contents aloud unless they also ask for a reading.",
     "- The user asks something about you that this conversation does not already answer, for example which AI model you run on.",
     "- The user answers a question you asked, including yes or no to a permission request.",
     "- A correction or a new detail changes work already requested.",
@@ -211,6 +218,7 @@ export interface CreateLiveSessionInput {
   history: LiveHistoryMessage[];
   cloudHome: boolean;
   voice?: string;
+  voiceSpeed?: number;
   voiceLanguage?: "auto" | "en" | "zh";
   endpoint?: LiveEndpoint;
   fetchImpl?: typeof fetch;
@@ -230,7 +238,7 @@ export async function createLiveSession(input: CreateLiveSessionInput): Promise<
   const body = {
     session: {
       model: endpoint.model,
-      instructions: liveInstructions(input.bot, { cloudHome: input.cloudHome, voiceLanguage: input.voiceLanguage }),
+      instructions: liveInstructions(input.bot, { cloudHome: input.cloudHome, voiceLanguage: input.voiceLanguage, voiceSpeed: input.voiceSpeed }),
       delegation: { type: "client" },
       audio: { output: { voice: liveVoice(input.voice) } },
       // Azure's GPT-Live refuses `session.client` ("Unknown parameter"): see LIVE_DATA_CHANNEL for who may hold such a call.

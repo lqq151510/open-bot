@@ -171,7 +171,9 @@ let fakeDockerFixture: string;
 let fakeVpsFixture: string;
 let fakeDockerLog: string;
 let stderr = "";
-let connectorAccounts: Array<{ id: string; alias?: string; status: string; toolkit: { slug: string } }> = [];
+let connectorAccounts: Array<{ id: string; alias?: string; status: string; toolkit: { slug: string };
+  state?: { authScheme: "OAUTH2"; val: { status: string; scope: string; access_token: string } } }> = [];
+let connectorLinkAccountId: string | undefined;
 let connectorAccountsGate: DeferredGate | null = null;
 // Project keys served by the stubbed marketplace catalog; empty means composio falls back to its curated list.
 let connectorCatalogToolkits: Array<{ slug: string; name: string }> = [];
@@ -928,7 +930,7 @@ beforeAll(async () => {
       if (req.url.endsWith("/link")) {
         connectorLinkRequests.push(body);
         res.writeHead(200, { "content-type": "application/json" });
-        return res.end(JSON.stringify({ redirect_url: "https://connect.composio.dev/fixture-only" }));
+        return res.end(JSON.stringify({ redirect_url: "https://connect.composio.dev/fixture-only", connected_account_id: connectorLinkAccountId }));
       }
       if (req.method === "POST" || req.method === "PATCH") connectorSessionAuthConfigs.push(body.auth_configs);
       res.writeHead(201, { "content-type": "application/json" });
@@ -983,7 +985,7 @@ beforeAll(async () => {
       }
       // Google's answer, as Composio relays it, when the connection lacks a permission the action needs.
       const calledTool = body && typeof body === "object" ? ((body as { params?: { name?: unknown } }).params?.name) : undefined;
-      if (calledTool === "GMAIL_CREATE_FILTER") {
+      if (["GMAIL_CREATE_FILTER", "GOOGLEDOCS_GET_DOCUMENT", "GOOGLESHEETS_GET_SPREADSHEET", "GOOGLESLIDES_GET_PRESENTATION"].some((tool) => tool === calledTool)) {
         res.writeHead(200, { "content-type": "application/json" });
         return res.end(JSON.stringify({
           jsonrpc: "2.0",
@@ -12223,6 +12225,58 @@ describe("harness HTTP API", () => {
     }
   });
 
+  it("a Google Docs card waits for the account from its own link and resumes only after that account grants Docs access", async () => {
+    expect((await api("PUT", "/api/config", { composio: { apiKey: "ak_good" } })).status).toBe(200);
+    const bot = (await api("POST", "/api/bots")).body.bot;
+    const partialId = "ca_docs_partial", repairedId = "ca_docs_reconnected";
+    const google = "https://www.googleapis.com/auth/";
+    const secret = "fixture-only-google-provider-secret";
+    const row = (id: string, scope: string) => ({ id, toolkit: { slug: "googledocs" }, status: "ACTIVE",
+      state: { authScheme: "OAUTH2" as const, val: { status: "ACTIVE", scope, access_token: secret } } });
+    try {
+      const token = await mintTestCapability(BASE, bot.id, bot.threadId, { kind: "connectors" });
+      const requested = await fetch(`${BASE}/api/internal/connectors/request`, { method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+        body: JSON.stringify({ botId: bot.id, threadId: bot.threadId, resumeKey: "google-docs-check", items: [{ slug: "googledocs" }] }),
+      });
+      expect(requested.status).toBe(200);
+      const { messageIds: [messageId] } = await requested.json() as { messageIds: string[] };
+      const endpoint = `/api/bots/${bot.id}/connector-cards/${messageId}`;
+      const authorize = () => api("POST", `${endpoint}/authorize`, { threadId: bot.threadId });
+      const status = () => api("GET", `${endpoint}/status?threadId=${bot.threadId}`);
+      const resume = () => api("POST", `${endpoint}/resume`, { threadId: bot.threadId });
+      const card = async () => {
+        const messages = (await api("GET", `/api/threads/${bot.threadId}/messages`)).body.messages;
+        const written = JSON.stringify(messages);
+        for (const value of [partialId, repairedId, secret, "connect.composio.dev/fixture-only"]) expect(written).not.toContain(value);
+        return messages.find((entry: { id: string }) => entry.id === messageId)?.connector;
+      };
+      connectorLinkAccountId = partialId;
+      expect(await authorize()).toMatchObject({ status: 200, body: { accountId: partialId } });
+      connectorAccounts.push(row("ca_other_docs", google + "documents"));
+      expect((await status()).body.connected).toBe(false);
+      expect(await card()).toMatchObject({ status: "authorizing" });
+      connectorAccounts.push(row(partialId, `${google}userinfo.email ${google}drive`));
+      expect((await status()).body).toMatchObject({ connected: false, status: "MISSING_PRODUCT_PERMISSION" });
+      expect(await card()).toMatchObject({ status: "failed", errorCode: "missing_product_permission" });
+      expect((await resume()).status).toBe(409);
+      const inventory = (await api("GET", "/api/connectors?services=googledocs")).body;
+      expect(inventory.services.googledocs).toMatchObject({ connected: true, accounts: expect.arrayContaining([{ id: partialId, status: "MISSING_PRODUCT_PERMISSION" }]) });
+      expect(JSON.stringify(inventory)).not.toContain(secret);
+      connectorLinkAccountId = repairedId;
+      expect(await authorize()).toMatchObject({ status: 200, body: { accountId: repairedId } });
+      expect((await status()).body.connected).toBe(false);
+      connectorAccounts.push(row(repairedId, `${google}userinfo.email ${google}documents.readonly`));
+      expect((await status()).body).toMatchObject({ connected: true, status: "ACTIVE" });
+      expect(await card()).toMatchObject({ status: "connected" });
+      expect((await resume()).status).toBe(200);
+    } finally {
+      connectorAccounts = [];
+      connectorLinkAccountId = undefined;
+      await api("DELETE", `/api/bots/${bot.id}`);
+    }
+  });
+
   it("checks a bot's auth_config_id in the person's Composio project before its card shows, and connects with it", async () => {
     expect((await api("PUT", "/api/config", { composio: { apiKey: "ak_good" } })).status).toBe(200);
     const bot = (await api("POST", "/api/bots")).body.bot;
@@ -12346,8 +12400,12 @@ describe("harness HTTP API", () => {
     }
   };
 
-  it("explains a missing Google permission instead of passing the bare 403 to the bot", async () => {
-    // GMAIL_CREATE_FILTER needs gmail.settings.basic, which the default Composio Gmail connection never asks for.
+  it.each([
+    ["GMAIL_CREATE_FILTER", "https://www.googleapis.com/auth/gmail.settings.basic"],
+    ["GOOGLEDOCS_GET_DOCUMENT", "reconnect Google Docs in Connected apps"],
+    ["GOOGLESHEETS_GET_SPREADSHEET", "reconnect Google Sheets in Connected apps"],
+    ["GOOGLESLIDES_GET_PRESENTATION", "reconnect Google Slides in Connected apps"],
+  ])("explains a missing Google permission for %s instead of passing the bare 403 to the bot", async (tool, expected) => {
     expect((await api("PUT", "/api/config", { composio: { apiKey: "" } })).status).toBe(200);
     const bot = (await api("POST", "/api/bots")).body.bot;
     try {
@@ -12356,7 +12414,7 @@ describe("harness HTTP API", () => {
       const response = await fetch(`${BASE}/api/internal/connectors/mcp`, {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: "GMAIL_CREATE_FILTER", arguments: {} } }),
+        body: JSON.stringify({ jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: tool, arguments: {} } }),
       });
       expect(response.status).toBe(200);
       const body = await response.json() as { result: { content: Array<{ text: string }>; isError?: boolean } };
@@ -12364,8 +12422,7 @@ describe("harness HTTP API", () => {
       expect(texts[0]).toContain("ACCESS_TOKEN_SCOPE_INSUFFICIENT");
       expect(body.result.isError).toBe(true);
       const hint = texts.slice(1).join("\n");
-      expect(hint).toContain("https://www.googleapis.com/auth/gmail.settings.basic");
-      expect(hint).toContain("Reconnecting");
+      expect(hint).toContain(expected);
       expect(hint).toContain("Do not retry");
     } finally {
       await api("DELETE", `/api/bots/${bot.id}`);
@@ -12400,8 +12457,20 @@ describe("harness HTTP API", () => {
         method: "tools/call",
         params: { name: "COMPOSIO_MULTI_EXECUTE_TOOL", arguments: { tools, sync_response_to_workbench: false } },
       });
+      const review = async (threadId: string, pending: ReturnType<typeof call>, behavior: "allow" | "deny") => {
+        const relaysBefore = relayed().length;
+        let requestId: string | undefined;
+        await expect.poll(async () => {
+          const messages: any[] = (await api("GET", `/api/threads/${threadId}/messages?limit=100`)).body.messages;
+          requestId = messages.findLast(row => row.card?.outboundRequest && !row.card.answered)?.card.requestId;
+          return requestId;
+        }, { timeout: 5_000 }).toBeTruthy();
+        expect(relayed()).toHaveLength(relaysBefore);
+        expect((await api("POST", `/api/threads/${threadId}/respond`, { requestId, behavior })).status).toBe(200);
+        return pending;
+      };
 
-      const allowed = await direct("GMAIL_SEND_EMAIL");
+      const allowed = await review(bot.threadId, direct("GMAIL_SEND_EMAIL"), "allow");
       expect(allowed.status).toBe(200);
       expect(allowed.body.result.content[0].text).toBe("relay-ok");
       expect(relayed().at(-1)).toEqual({
@@ -12411,7 +12480,7 @@ describe("harness HTTP API", () => {
         params: { name: "GMAIL_SEND_EMAIL", arguments: {} },
       });
 
-      const batched = await multi([{ tool_slug: "GMAIL_SEND_EMAIL", arguments: {} }]);
+      const batched = await review(bot.threadId, multi([{ tool_slug: "GMAIL_SEND_EMAIL", arguments: {} }]), "allow");
       expect(batched.body.result.content[0].text).toBe("relay-ok");
 
       const held = relayed().length;
@@ -12459,17 +12528,7 @@ describe("harness HTTP API", () => {
           { jsonrpc: "2.0", id: 22, method: "tools/call", params: { name: "COMPOSIO_MULTI_EXECUTE_TOOL", arguments: { tools: [{ arguments: {} }] } } },
           legacyToken,
         );
-        let card: any;
-        await expect.poll(async () => {
-          const messages: any[] = (await api("GET", `/api/threads/${legacy.threadId}/messages?limit=100`)).body.messages;
-          card = messages.findLast((row) => row.card?.outboundRequest && !row.card.answered);
-          return Boolean(card);
-        }, { timeout: 5_000 }).toBe(true);
-        expect(relayed()).toHaveLength(beforeOpaque);
-        expect((await api("POST", `/api/threads/${legacy.threadId}/respond`, {
-          requestId: card.card.requestId, behavior: "deny",
-        })).status).toBe(200);
-        expect((await legacyMalformed).body.result.isError).toBe(true);
+        expect((await review(legacy.threadId, legacyMalformed, "deny")).body.result.isError).toBe(true);
         expect(relayed()).toHaveLength(beforeOpaque);
       } finally {
         await api("DELETE", `/api/bots/${legacy.id}`);
@@ -13186,6 +13245,7 @@ describe("bot memory API", () => {
   it("session_search recalls the bot's own earlier task from a later one, and only its own", async () => {
     const bot = (await api("POST", "/api/bots", {})).body.bot;
     const other = (await api("POST", "/api/bots", {})).body.bot;
+    const original = "The site audit found three broken links on the pricing page. 明天下午在图书馆见面。明日は京都駅で集合。내일도서관에서만나요.";
     try {
       for (const b of [bot, other]) {
         expect((await api("PATCH", `/api/bots/${b.id}`, {
@@ -13196,7 +13256,7 @@ describe("bot memory API", () => {
 
       rmSync(fakeClaudeDump, { force: true });
       expect((await api("POST", `/api/bots/${bot.id}/messages`, {
-        text: "The site audit found three broken links on the pricing page",
+        text: original,
       })).status).toBe(202);
       const dump = await readJsonFileWhenReady<{
         systemPrompt?: string;
@@ -13211,7 +13271,7 @@ describe("bot memory API", () => {
       }, { timeout: 5_000 }).toBe(false);
 
       expect((await api("POST", `/api/bots/${other.id}/messages`, {
-        text: "my own audit found broken links as well",
+        text: "my own audit found broken links as well. 另一个图书馆的价格。",
       })).status).toBe(202);
       await api("POST", `/api/bots/${other.id}/interrupt`);
 
@@ -13232,6 +13292,15 @@ describe("bot memory API", () => {
       expect(String(hits[0]!.snippet)).toContain("[broken] [links]");
       expect(hits[0]!.task).toBeTypeOf("string");
 
+      for (const [query, keyword] of [["图书馆，audit", "图书馆"], ["「京都駅」", "京都駅"], ["도서관?", "도서관"]]) {
+        const response = await search(query);
+        expect(response.status).toBe(200);
+        const result = await response.json() as { hits: Array<{ threadId: string; messageId: string; snippet: string }> };
+        expect(result.hits).toEqual([
+          expect.objectContaining({ threadId: firstThreadId, messageId: hits[0]!.messageId, snippet: expect.stringContaining("[" + keyword + "]") }),
+        ]);
+      }
+
       const theirs = (await (await search("audit broken links", other.threadId, other.id)).json()) as { hits: Array<{ threadId: string; messageId: string }> };
       expect(theirs.hits.map((hit) => hit.threadId)).toEqual([other.threadId]);
 
@@ -13245,7 +13314,7 @@ describe("bot memory API", () => {
       expect(await whole.json()).toMatchObject({
         threadId: firstThreadId,
         role: "user",
-        text: "The site audit found three broken links on the pricing page",
+        text: original,
       });
       expect((await read(other.threadId, theirs.hits[0]!.messageId)).status).toBe(404);
       expect((await read(firstThreadId, "")).status).toBe(400);

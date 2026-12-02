@@ -1,4 +1,5 @@
 import { gapIn, type PastedGap, type PastedMcpServer, type PastedSecret } from "@/lib/mcp-paste";
+import type { McpStartupIssue } from "../../shared/mcp-startup";
 
 import { resultBudgetDraft, type McpMessage, type McpResultBudgetDraft, type McpResultBudgetListing } from "./McpResultBudgetField";
 
@@ -9,6 +10,7 @@ export interface StdioMcpListing extends McpResultBudgetListing {
   args: string[];
   envKeys: string[];
   enabled: boolean;
+  startupIssue?: McpStartupIssue;
 }
 export interface RemoteMcpListing extends McpResultBudgetListing {
   name: string;

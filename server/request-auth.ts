@@ -353,6 +353,7 @@ export const CLIENT_ALLOW: ReadonlyArray<{ methods: readonly string[]; path: Reg
   { methods: ["POST"], path: /^\/api\/bots\/[\w-]+\/respond$/ },
   { methods: ["POST"], path: /^\/api\/threads\/[\w-]+\/respond$/ },
   { methods: ["POST"], path: /^\/api\/threads\/[\w-]+\/undo$/ }, // whoever may answer the card: see the handler
+  { methods: ["POST"], path: /^\/api\/threads\/[\w-]+\/outgoing-drafts\/[\w-]+$/ },
   { methods: ["PATCH"], path: /^\/api\/bots\/[\w-]+\/cards\/[\w-]+$/ },
   { methods: ["POST"], path: /^\/api\/bots\/[\w-]+\/secret-cards\/[\w-]+\/(?:resume|dismiss)$/ },
   // A secret only the conversation's own person may type in: kept behind the card, never in Settings (routes/secret-cards.ts).
@@ -437,6 +438,7 @@ export const CLIENT_ALLOW: ReadonlyArray<{ methods: readonly string[]; path: Reg
   { methods: ["PUT"], path: /^\/api\/bots\/[\w-]+\/reports-to$/ },
   // a Team Cloud bot's sharing: the handler lets only someone who can edit the bot change it
   { methods: ["PUT"], path: /^\/api\/bots\/[\w-]+\/access$/ },
+  { methods: ["GET", "PUT"], path: /^\/api\/bots\/[\w-]+\/draft-review$/ },
   { methods: ["GET"], path: /^\/api\/bots\/[\w-]+\/learning-capabilities$/ },
   { methods: ["GET", "POST"], path: /^\/api\/bots\/[\w-]+\/learnings$/ },
   { methods: ["GET", "PATCH"], path: /^\/api\/bots\/[\w-]+\/learnings\/[\w-]+$/ },

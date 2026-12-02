@@ -42,7 +42,8 @@ import { codexSelectedProviderArgs, decodeCodexSelection, OFFICIAL_CODEX_PROVIDE
 import { codexLocalProviderArgs } from "./local-inject.ts";
 import { codexBackgroundRoute, runCodexBackgroundRoute, runCodexOneShot } from "./codex-background-text.ts";
 import { augmentedPath } from "../env-path.ts";
-import { classifyError, computeBackoff, interruptibleDelay, RETRY_MAX_ATTEMPTS } from "./retry.ts";
+import { classifyError, computeBackoff, interruptibleDelay, isContextOverflow, RETRY_MAX_ATTEMPTS } from "./retry.ts";
+import { noticeFailure } from "../chat-notices.ts";
 import { appendNative } from "./native.ts";
 import { answersAlone, permissionLaunchCwd, shellRequest } from "./permission-command.ts";
 import { commandSummary, toolDetailPreview } from "../tool-summary.ts";
@@ -995,6 +996,13 @@ export const CodexDriver: ProviderDriver<CodexConfig> = {
       };
       const turnError = (error: { message?: unknown; codexErrorInfo?: unknown }) => {
         const raw = String(error.message);
+        const overflow = error.codexErrorInfo === "contextWindowExceeded" || isContextOverflow(raw);
+        if (overflow) {
+          const reported = noticeFailure("chat.notice.contextOverflow");
+          if (reported.message !== state.lastError) emit({ ...base(threadId, turnId), type: "runtime.error", ...reported });
+          state.lastError = reported.message;
+          return;
+        }
         const refused = chatgptTurn && loginMark() !== null && (codexSignInRefused(error) ||
           (state.authRecovery && !/\b403\b|forbidden/i.test(raw) && /\b401\b|unauthorized/i.test(raw)));
         if (retryLoginRace(raw, refused)) return;
@@ -1193,8 +1201,9 @@ export const CodexDriver: ProviderDriver<CodexConfig> = {
             }
             if (abandoned) break;
             reportUnsupportedCalls(rolloutAt, (message, text) => emit({ ...base(threadId, turnId), type: "runtime.notice", message, ...(text ? { text } : {}) }));
+            const reason = classifyError({ text: state.lastError }).reason;
             void settle(t.status === "completed", t.status === "completed" ? null :
-              (classifyError({ text: state.lastError }).reason === "provider_safety" ? "provider_safety" : (state.lastError || t.status || "failed")));
+              (reason === "provider_safety" || reason === "context_overflow" ? reason : (state.lastError || t.status || "failed")));
             break;
           }
           case "error": {
@@ -1291,8 +1300,9 @@ export const CodexDriver: ProviderDriver<CodexConfig> = {
           void relaunch(verdict.reason, exitMessage, "exit_before_result").catch(() => {});
           return;
         }
-        emit({ ...base(threadId, turnId), type: "runtime.error", message: exitMessage });
-        void settle(false, "exit_before_result");
+        const overflow = verdict.reason === "context_overflow" || isContextOverflow(state.lastError);
+        if (!overflow || !isContextOverflow(state.lastError)) emit({ ...base(threadId, turnId), type: "runtime.error", ...(overflow ? noticeFailure("chat.notice.contextOverflow") : { message: exitMessage }) });
+        void settle(false, overflow ? "context_overflow" : "exit_before_result");
       });
 
       active.set(threadId, { stop, turnId, asks, steer: steerActiveTurn, pid: child.pid });
@@ -1513,6 +1523,11 @@ export const CodexDriver: ProviderDriver<CodexConfig> = {
           return relaunch(verdict.reason, reported.message, "rpc_error");
         }
         if (!state.settled && !abandoned) {
+          if (verdict.reason === "context_overflow") {
+            emit({ ...base(threadId, turnId), type: "runtime.error", ...noticeFailure("chat.notice.contextOverflow") });
+            await settle(false, verdict.reason);
+            return;
+          }
           if (refused) loginRefused(); else if (chatgptTurn && CODEX_MISSING_CREDENTIALS.test(raw)) loginCheck.forget();
           emit({
             ...base(threadId, turnId), type: "runtime.error",

@@ -32,12 +32,23 @@ type CalendarFailure = "notDetermined" | "writeOnly" | "restricted" | "denied" |
 
 export type LocalCalendarResult<T = unknown> = ({ status: "granted" } & T) | { status: CalendarFailure };
 
+export interface LocalRainForecast {
+  place: string;
+  timeZone: string;
+  unit: "mm" | "in";
+  daily: Array<{ date: string; rainfall: number | null }>;
+  hourly: Array<{ at: number; date: string; chance: number | null }>;
+}
+
+export type LocalWeatherResult = { status: "ready"; text: string; forecast?: LocalRainForecast }
+  | { status: "unavailable" | "busy" };
+
 /** Local desktop IPC. A calendar query contains only the explicitly chosen calendars and date range. */
 export interface LocalCalendarBridge {
   list(): Promise<LocalCalendarResult<{ calendars: LocalCalendarOption[] }>>;
   status(): Promise<LocalCalendarResult>;
   request(): Promise<LocalCalendarResult<{ calendars: LocalCalendarOption[] }>>;
   preview(ids: string[], days: BriefingDays): Promise<LocalCalendarResult<{ preview: LocalCalendarPreview }>>;
-  weather(): Promise<{ status: "ready"; text: string } | { status: "unavailable" | "busy" }>;
+  weather(): Promise<LocalWeatherResult>;
   openShortcuts(): Promise<void | false>;
 }

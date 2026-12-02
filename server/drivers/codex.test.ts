@@ -2475,6 +2475,22 @@ process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result})+'\\n');});`)
     expect(recorder.events.some((event) => event.type === "turn.retrying")).toBe(false);
   });
 
+  it("does not relaunch for a Codex RPC context overflow reported with a gateway status", async () => {
+    await create();
+    const canary = "fixture-only provider context";
+    const dump = join(scratch, "context-overflow.json");
+    process.env.FAKE_CODEX_DUMP = dump;
+    process.env.FAKE_CODEX_START_ERROR = JSON.stringify({ code: -32603, message: `502 context_length_exceeded: ${canary}` });
+    process.env.FAKE_CODEX_RETRY_SCALE = "0.001";
+    await instance.adapter.sendTurn({ threadId: "codex-context-overflow", text: "Fixture request" });
+    expect(await recorder.until((event) => event.type === "turn.completed")).toMatchObject({ ok: false, stopReason: "context_overflow" });
+    const errors = recorder.events.filter((event) => event.type === "runtime.error");
+    expect(errors).toEqual([expect.objectContaining({ text: expect.objectContaining({ key: "chat.notice.contextOverflow" }) })]);
+    expect(JSON.stringify(errors)).not.toContain(canary);
+    expect(recorder.events).not.toContainEqual(expect.objectContaining({ type: "turn.retrying" }));
+    expect(JSON.parse(readFileSync(dump, "utf8")).calls.map((call: { method: string }) => call.method)).not.toContain("turn/start");
+  });
+
   it.each(["happy", "resume-then-missing"])("never rebuilds Company history again after user submission (%s)", async (mode) => {
     await create({ managed: true, mode });
     const dump = join(scratch, "company-submitted-turn.json");
@@ -3375,6 +3391,19 @@ process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result})+'\\n');});`)
     expect(errors[0]).toMatchObject({ message: expect.stringContaining("blocked by our safety systems") });
     expect(errors[0]).not.toHaveProperty("setup");
     expect(recorder.events.some((e) => e.type === "turn.retrying")).toBe(false);
+  });
+
+  it("stops a single accepted Codex turn when app-server reports structured context overflow", async () => {
+    await create({ mode: "context-overflow" });
+    const dump = join(scratch, "structured-context.json");
+    process.env.FAKE_CODEX_DUMP = dump;
+    await instance.adapter.sendTurn({ threadId: "codex-structured-context", text: "Fixture request" });
+    expect(await recorder.until((event) => event.type === "turn.completed")).toMatchObject({ ok: false, stopReason: "context_overflow" });
+    const errors = recorder.events.filter((event) => event.type === "runtime.error");
+    expect(errors).toEqual([expect.objectContaining({ text: expect.objectContaining({ key: "chat.notice.contextOverflow" }) })]);
+    expect(JSON.stringify(errors)).not.toContain("fixture-only provider context");
+    expect(recorder.events).not.toContainEqual(expect.objectContaining({ type: "turn.retrying" }));
+    expect(JSON.parse(readFileSync(dump, "utf8")).calls.filter((call: { method: string }) => call.method === "turn/start")).toHaveLength(1);
   });
 
   describe("Codex's own retries and a refused ChatGPT sign-in", () => {

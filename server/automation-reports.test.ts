@@ -48,7 +48,7 @@ describe("what the chat's own session reads", () => {
 });
 
 /** A real Store; the routine runs live in a stand-in for the RoutineManager, which keeps their report states. */
-function fixture(options: { threadLanguage?: (threadId: string) => string | undefined } = {}) {
+function fixture(options: { threadLanguage?: (threadId: string) => string | undefined; mayReport?: (run: RoutineRun) => boolean } = {}) {
   const store = new Store(selection);
   const bot = store.createBot({ name: "Pepper" });
   const main = bot.threadId;
@@ -75,7 +75,7 @@ function fixture(options: { threadLanguage?: (threadId: string) => string | unde
     store, routines: () => manager, busy: (_botId, threadId) => busy.has(threadId),
     wrote: (_bot: BotRecord, threadId) => wrote.push(threadId),
     notify: (kind, _bot, threadId, detail) => notified.push({ kind, threadId, detail }),
-    ...(options.threadLanguage ? { threadLanguage: options.threadLanguage } : {}),
+    ...options,
   });
   const reports = create();
   let serial = 0;
@@ -168,6 +168,23 @@ describe("automation reports", () => {
     f.reports.runSettled(f.runs.get(run.id)!, `turn-${run.id}`);
     expect(f.lines()).toHaveLength(1);
     expect(f.notified).toHaveLength(1);
+  });
+
+  it("drops a held private reply when its audience changes, including on restart and fallback notification", () => {
+    let privateAudience = true;
+    const f = fixture({ mayReport: () => privateAudience });
+    f.busy.add(f.main);
+    const run = f.finished("Private calendar details");
+    f.reports.runSettled(run);
+    expect(run.report?.state).toBe("pending");
+    privateAudience = false;
+    f.busy.delete(f.main);
+    f.create().flush();
+    f.reports.flush();
+    f.reports.runSettled(run);
+    expect(f.added()).toEqual([]);
+    expect(f.notified).toEqual([]);
+    expect(run.report).toBeUndefined();
   });
 
   it("leaves a run that began before reports existed to the status card it already has", () => {

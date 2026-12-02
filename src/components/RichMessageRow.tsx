@@ -4,14 +4,16 @@ import { t } from "@/lib/i18n";
 import { AppMessage } from "./app/AppMessage";
 import { BugReportNote } from "./BugReportNote";
 import { GoalRunRow } from "./GoalRunCard";
+import { GmailDraftReceipt } from "./GmailDraftReceipt";
 import { HelperKeySuggestion } from "./HelperKeySuggestion";
+import { OutgoingDraftCard } from "./OutgoingDraftCard";
 import { MessageBoundary } from "./MessageBoundary";
 import { WidgetMessage } from "./widget/WidgetMessage";
 
 export function richRowKind(message: Message): Message["kind"] {
   // OpenBot's follow-up is text the model reads, drawn under its intro's card row (OptionsCardRow).
   if (message.helperFollowup) return "options";
-  if (message.setupSuggestion || (message.kind === "goal.run" && message.goalRun)) return "widget";
+  if (message.outgoingDraft || message.gmailDraft || message.setupSuggestion || (message.kind === "goal.run" && message.goalRun)) return "widget";
   if (message.kind === "widget" && !message.widget) return "text";
   if (message.kind === "app" && !message.app) return "text";
   return message.kind;
@@ -19,15 +21,18 @@ export function richRowKind(message: Message): Message["kind"] {
 
 /** `room`: shown to everyone in a room, view-only. */
 export function RichMessageRow({ botId, botName, threadId, message, room }: { botId: string; botName: string; threadId?: string; message: Message; room?: boolean }) {
+  const draft = message.outgoingDraft
+    ? <OutgoingDraftCard draft={message.outgoingDraft} messageId={message.id} botId={botId} threadId={threadId} readOnly={room} />
+    : message.gmailDraft && <GmailDraftReceipt draft={message.gmailDraft} />;
   return (
     <MessageBoundary fallbackText={message.text ?? ""}>
-      {message.setupSuggestion
+      {draft ?? (message.setupSuggestion
         ? <HelperKeySuggestion threadId={threadId} message={message} />
         : message.kind === "goal.run"
           ? <GoalRunRow botId={botId} threadId={threadId} message={message} />
           : message.kind === "app"
             ? <AppMessage botId={botId} botName={botName} threadId={threadId} message={message} room={room} />
-            : <WidgetMessage botId={botId} threadId={threadId} message={message} viewOnly={room} />}
+            : <WidgetMessage botId={botId} threadId={threadId} message={message} viewOnly={room} />)}
     </MessageBoundary>
   );
 }

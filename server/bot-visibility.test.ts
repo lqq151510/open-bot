@@ -352,6 +352,13 @@ describe("a Team Cloud's audiences", () => {
     expect(admin.member).toBe(false);
     expect([admin.thread("t-pub"), admin.thread("t-pub-3"), admin.thread("t-room-pub"), admin.thread("t-room-pub-2")]).toEqual([true, true, true, true]);
     expect(admin.thread("t-pub-2")).toBe(false);
+    const pageWatch = { botId: "pub", sourceThreadId: "t-pub-2", pageWatch: {} };
+    expect(routineVisible(pageWatch, admin)).toBe(false);
+    for (const checks of [["mail"], []]) {
+      expect(routineVisible({ botId: "pub", sourceThreadId: "t-pub-2", checks }, admin)).toBe(false);
+      expect(routineVisible({ botId: "pub", sourceThreadId: "t-pub-3", checks }, admin)).toBe(true);
+    }
+    expect(routineVisible(pageWatch, new VisibleSet(open, openGroups, ADA, undefined, { of: audiences, person: ADA_KEY }))).toBe(true);
     expect(admin.hides("t-pub-2")).toBe(true);
     expect(admin.hides("t-pub")).toBe(false);
     // Every bot (a restricted one too), every room and every section stay an admin's.

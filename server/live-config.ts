@@ -1,5 +1,6 @@
 // Live calls' settings in config.json: schema, type and environment overrides, kept out of server/config.ts.
 import { z } from "zod";
+import { LIVE_SPEED_MAX, LIVE_SPEED_MIN, livePlaybackSpeed } from "../shared/live-call.ts";
 
 export const LIVE_KEY_NEEDS_ENDPOINT = "Save the Azure endpoint first: a Live key works only with the endpoint it was saved for.";
 const NOWHERE = "nowhere";
@@ -12,7 +13,7 @@ export const liveConfigSchema = z.object({
   azureEndpoint: z.string().trim().max(300).optional(),
   azureDeployment: z.string().trim().max(64).optional(),
   voice: z.string().trim().max(40).regex(/^[a-z]*$/, "a Live voice is a lowercase built-in voice name").optional(),
-  voiceSpeed: z.number().min(0.75).max(1.5).optional(),
+  voiceSpeed: z.number().min(LIVE_SPEED_MIN).max(LIVE_SPEED_MAX).transform(livePlaybackSpeed).optional(),
   voiceLanguage: z.enum(["auto", "en", "zh"]).optional(),
   readTypedReplies: z.boolean().optional(),
   idleMinutes: z.number().int().min(1).max(60).optional(),

@@ -40,6 +40,41 @@ const appRow = message("a1", "[App] Coffee counter\nCups of coffee today", {
   app: { v: 1, source: "html", title: "Coffee counter", doc: "d0", rev: 0, bytes: 900, height: 200, border: true, network: { connect: [], resources: [] } },
 });
 
+describe("outgoing drafts", () => {
+  it("draws the draft fields on their native card in the bot chat", () => {
+    const draft = message("draft", "Fallback for older clients", { role: "bot", outgoingDraft: {
+      botId: "bot", revision: 1, status: "draft", content: { app: "slack", channel: "C012", body: "My message" },
+    } });
+    const markup = renderToStaticMarkup(createElement(ChatView, { bot: bot([draft]) }));
+    expect(markup).toContain('data-outgoing-draft="draft"');
+    expect(markup).toContain("My message");
+    expect(markup).toContain("C012");
+    expect(markup).not.toContain("Fallback for older clients");
+  });
+});
+
+describe("Gmail draft receipts", () => {
+  it.each([
+    ["saved", "ca11ab1e55", "Saved in Gmail", "https://mail.google.com/mail/#all/ca11ab1e55", "View conversation in Gmail"],
+    ["saved", "id/with?#", "Saved in Gmail", "https://mail.google.com/mail/#drafts", "Open Gmail drafts"],
+    ["sent", "opaque-id", "Sent", "https://mail.google.com/mail/#all/opaque-id", "View conversation in Gmail"],
+    ["discarded", undefined, "Discarded", "https://mail.google.com/mail/#drafts", "Open Gmail drafts"],
+  ] as const)("shows the remote %s status and links to Gmail", (status, threadId, label, href, linkText) => {
+    const receipt = message("remote", "", { role: "bot", gmailDraft: {
+      botId: "bot", draftId: "fixture-remote-id", subject: "Meeting <Subject>", threadId, status,
+    } });
+    const markup = renderToStaticMarkup(createElement(ChatView, { bot: bot([receipt]) }));
+    const card = markup.match(/<section[^>]*data-gmail-draft[\s\S]*?<\/section>/)?.[0];
+    expect(card).toContain(`data-gmail-draft="${status}"`);
+    expect(card).toContain(label);
+    expect(card).toContain("Meeting &lt;Subject&gt;");
+    expect(card).toContain(`href="${href}"`);
+    expect(card).toContain(linkText);
+    expect(card).not.toContain("<button");
+    expect(card).not.toContain("data-outgoing-draft");
+  });
+});
+
 describe("app rows", () => {
   it("draw as the host's card with the app's title and who made it", () => {
     const markup = renderToStaticMarkup(createElement(ChatView, { bot: bot([message("m1", "count my coffees"), appRow]) }));

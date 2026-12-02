@@ -49,6 +49,24 @@ describe("LinkHoverCard", () => {
     act(() => root.unmount());
     host.remove();
     vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("loads the page title on hover once per link and keeps its destination visible", async () => {
+    const url = "https://example.test/archive?author=Kai#section";
+    const fetch = vi.fn(async () => Response.json({ title: "中国 & Café" }));
+    vi.stubGlobal("fetch", fetch);
+    act(() => root.render(createElement(LinkHoverCard, { href: url, children: (anchor) => createElement("a", { ...anchor, href: url }, "archive") })));
+    expect(fetch).not.toHaveBeenCalled();
+    fire(link(), "pointerover");
+    await act(async () => { await vi.advanceTimersByTimeAsync(HOVER_OPEN_DELAY_MS); });
+    expect(fetch).toHaveBeenCalledWith("/api/chat/link-title", expect.objectContaining({ body: JSON.stringify({ url: url.split("#")[0] }) }));
+    expect(card()?.textContent).toContain("中国 & Café");
+    expect(card()?.textContent).toContain("example.test");
+    act(() => { link().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+    fire(link(), "pointerover");
+    await act(async () => { await vi.advanceTimersByTimeAsync(HOVER_OPEN_DELAY_MS); });
+    expect(fetch).toHaveBeenCalledOnce();
   });
 
   it("opens after a short rest and describes the link", () => {

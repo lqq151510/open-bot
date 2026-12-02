@@ -1,5 +1,7 @@
 // How a chat-completions provider says no to a request, and what that means for the turn.
 import { ChatProtocolError, object } from "./openai-chat-protocol.ts";
+import { isContextOverflow } from "./retry.ts";
+import { ContextOverflowError } from "./runtime-notice-error.ts";
 
 export interface ProviderBody {
   error?: unknown;
@@ -90,9 +92,11 @@ export function refusedToolCallFailure(error: RejectedToolCallError, earlierStep
   return `The model ${what}. ${next} Provider: ${words.slice(0, 200)}`;
 }
 
-export function completionError(json: ProviderBody, label: string): ChatProtocolError | null {
+export function completionError(json: ProviderBody, label: string): Error | null {
   const message = providerError(json);
   if (!message) return null;
+  const code = object(json.error)?.code;
+  if (isContextOverflow(`${typeof code === "string" ? code : ""} ${message}`)) return new ContextOverflowError();
   const text = `provider returned a ${label}: ${message.slice(0, 200)}`;
   const refusal = toolCallRefusal(json.error);
   return refusal ? new RejectedToolCallError(text, refusal) : new ChatProtocolError(text);

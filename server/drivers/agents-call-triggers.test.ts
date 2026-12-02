@@ -15,6 +15,21 @@ function context(answers: { api?: unknown; response?: { ok: boolean; status: num
 }
 
 describe("app events in the trigger tools", () => {
+  it("sends a Gmail and Calendar check through the scheduled routine channel and accepts an update removing it", async () => {
+    const { calls, context: ctx } = context();
+    const input = { action: "create", when: "schedule", name: "New work", instructions: "Summarize urgent work.",
+      schedule: { type: "interval", every_minutes: 15 }, checks: ["mail", "calendar"] };
+    const created = await callTool("trigger", input, ctx);
+    expect(created.isError).toBeUndefined();
+    expect(created.text).toMatch(/what you will watch for and where you will report it\. Omit the check interval\.$/);
+    expect(calls[0]?.body).toMatchObject({ action: "create", kind: "schedule", routine: { checks: ["mail", "calendar"] } });
+    expect((await callTool("trigger", { action: "update", trigger_id: "r-1", checks: [] }, ctx)).isError).toBeUndefined();
+    expect(calls[1]?.body).toMatchObject({ changes: { checks: [] } });
+    for (const patch of [{ checks: [] }, { checks: ["runs"] }, { checks: ["calendar", "calendar"] }, { when: "webhook" }]) {
+      expect((await callTool("create_trigger", { ...input, ...patch }, ctx)).isError).toBe(true);
+    }
+    expect(calls).toHaveLength(2);
+  });
   it("sends an app_event with its filter in stored words, and says it applied", async () => {
     const { calls, context: ctx } = context();
     const result = await callTool("create_trigger", {

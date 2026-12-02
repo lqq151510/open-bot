@@ -51,6 +51,10 @@ function teamData(root: string): void {
     + " CREATE TABLE chat_followups(id TEXT PRIMARY KEY, kind TEXT, owner_id TEXT, thread_id TEXT, send_id TEXT, status TEXT, payload TEXT);"
     + " CREATE TABLE notification_log(id TEXT PRIMARY KEY, at INTEGER, kind TEXT, bot_id TEXT, bot_name TEXT, thread_id TEXT, group_id TEXT, title TEXT, body TEXT, avatar_url TEXT, for_person TEXT, read INTEGER);");
   ensureMemoryIndex(db);
+  db.exec("CREATE TABLE live_transcript_pages(thread_id TEXT, call_id TEXT, page INTEGER, id TEXT, at INTEGER, text TEXT, PRIMARY KEY(thread_id,call_id,page))");
+  const savedPage = db.prepare("INSERT INTO live_transcript_pages VALUES (?, 'call', 1, ?, 42, ?)");
+  savedPage.run("bob-chat", "p1", "Secret personal call");
+  savedPage.run("retired-chat", "p2", "Secret call whose chat ownership record is gone");
   db.exec("CREATE TABLE command_receipts(kind TEXT, key TEXT, at INTEGER, result TEXT, PRIMARY KEY (kind, key))");
   db.prepare("INSERT INTO command_receipts VALUES ('memory', 'k', 1, ?)").run("Bob's receipted secret");
   for (const [bot, text] of [["bot", "team notes"], [`bot--member-${BOB}`, "Bob's noted secret"], ["bobs-own", "Bob's own noted secret"]]) {
@@ -119,6 +123,7 @@ describe("what a Team Cloud's export leaves out (the private sentence: not the O
     expect(table(runtime, "SELECT id FROM assignments").map((row) => row.id)).toEqual(["as-team"]);
     expect(table(runtime, "SELECT assignment_id AS id FROM assignment_events").map((row) => row.id)).toEqual(["as-team"]);
     expect(table(messages, "SELECT bot_id AS id FROM memory_files").map((row) => row.id)).toEqual(["bot"]);
+    expect(table(messages, "SELECT text FROM live_transcript_pages")).toEqual([]);
     expect(textOf(messages).toLowerCase()).not.toContain("secret");
     expect(textOf(messages)).toContain("team question");
   });
@@ -147,12 +152,14 @@ describe("what a Team Cloud's export leaves out (the private sentence: not the O
     expect(table(join(team.data, "messages.db"), "SELECT thread_id AS id FROM messages").map((row) => row.id).sort()).toEqual(["main", "outside-thread", "room-thread"]);
     expect(table(join(team.data, "runtime.db"), "SELECT id FROM assignments").map((row) => row.id)).toEqual(["as-team"]);
     expect(textOf(join(team.data, "messages.db")).toLowerCase()).not.toContain("secret");
+    expect(table(join(team.data, "messages.db"), "SELECT text FROM live_transcript_pages")).toEqual([]);
 
     process.env.OMB_CLOUD_ROLE = "home";
     const own = directory();
     teamData(own);
     const home = await exported(own);
     expect(home.warnings).not.toContain(TEAM_PRIVATE_NOTE);
+    expect(table(join(home.data, "messages.db"), "SELECT text FROM live_transcript_pages WHERE thread_id = 'bob-chat'")).toEqual([{ text: "Secret personal call" }]);
     expect(existsSync(join(home.data, "workspaces", `bot--member-${BOB}`, "MEMORY.md"))).toBe(true);
     expect(table(join(home.data, "messages.db"), "SELECT thread_id AS id FROM messages").map((row) => row.id).sort()).toEqual(["bob-chat", "bobs-inbox", "main", "outside-thread", "room-thread"]);
   }, 60_000);

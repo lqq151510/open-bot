@@ -1,6 +1,9 @@
 // The provider key is never read or written here; without one a start answers 409 `needsKey`. A phone can never send device-revoked.
+import type { LiveTranscriptPage } from "../../shared/live-call-wire.ts";
+import type { RequestAuth } from "../request-auth.ts";
 import type { IncomingMessage } from "node:http";
 import { z } from "zod";
+import { LIVE_SPEED_MAX, LIVE_SPEED_MIN, LIVE_SPEED_STEP } from "../../shared/live-call.ts";
 import type { LiveProvider, LiveSettings } from "../../shared/wire.ts";
 import { azureLiveDeployment, azureOpenAiRoot, LiveSessionError, MAX_SDP_BYTES } from "../live-call.ts";
 import { LiveCallBusyError, type LiveCallController } from "../live-call-controller.ts";
@@ -9,6 +12,8 @@ import { PASS, type RouteContext, type RouteHandler } from "./table.ts";
 export interface LiveRouteDeps {
   calls: Pick<LiveCallController, "start" | "end" | "current" | "deviceRevoked">;
   resolveTarget(botId: string, threadId: string | undefined): { botId: string; botName: string; threadId: string } | null;
+  privateTranscript(auth: RequestAuth, botId: string, threadId: string): boolean;
+  transcriptPage(threadId: string, callId: string, number: number): LiveTranscriptPage | undefined;
   settings(): LiveSettings;
   saveSettings(patch: { provider?: LiveProvider; azureEndpoint?: string; azureDeployment?: string; voice?: string; voiceSpeed?: number; voiceLanguage?: "auto" | "en" | "zh"; readTypedReplies?: boolean; idleMinutes?: number }): Promise<LiveSettings>;
 }
@@ -20,6 +25,7 @@ const sessionBody = z.object({
   // Not trimmed: the SDP offer goes to OpenAI byte for byte.
   sdp: z.string().min(1).refine((sdp) => Buffer.byteLength(sdp) <= MAX_SDP_BYTES),
   client: z.enum(["desktop", "web", "ios", "android"]),
+  keepTranscript: z.boolean().optional(),
 }).strict();
 const endBody = z.object({ callId: z.string().min(1).max(120) }).strict();
 // Strict, so `key` is refused rather than ignored: the key is saved only through the credential store or PUT /api/config.
@@ -29,7 +35,7 @@ const settingsBody = z.object({
   azureEndpoint: z.string().trim().max(300).refine((url) => url === "" || azureOpenAiRoot(url) !== null).optional(),
   azureDeployment: z.string().trim().max(64).refine((name) => name === "" || azureLiveDeployment(name) === name).optional(),
   voice: z.string().trim().max(40).regex(/^[a-z]*$/).optional(),
-  voiceSpeed: z.number().min(0.75).max(1.5).optional(),
+  voiceSpeed: z.number().min(LIVE_SPEED_MIN).max(LIVE_SPEED_MAX).multipleOf(LIVE_SPEED_STEP).optional(),
   voiceLanguage: z.enum(["auto", "en", "zh"]).optional(),
   readTypedReplies: z.boolean().optional(),
   idleMinutes: z.number().int().min(1).max(60).optional(),
@@ -53,17 +59,25 @@ async function bodyOf(req: IncomingMessage, readBody: RouteContext["readBody"]):
 }
 
 export function createLiveRoutes(deps: LiveRouteDeps): RouteHandler {
-  return async ({ req, res, path, method, auth, json, readBody }) => {
+  return async ({ req, res, path, method, url, auth, json, readBody }) => {
     if (!path.startsWith("/api/live/")) return PASS;
 
+    if (method === "GET" && path === "/api/live/transcript") {
+      const botId = url.searchParams.get("botId") ?? "", threadId = url.searchParams.get("threadId") ?? "", callId = url.searchParams.get("callId") ?? "";
+      const page = Number(url.searchParams.get("page") ?? 1);
+      if (!id.safeParse(callId).success || !Number.isSafeInteger(page) || page < 1) return json(res, 400, { error: "Invalid call transcript page." });
+      if (!deps.privateTranscript(auth, botId, threadId)) return json(res, 404, { error: "No such private call." });
+      return json(res, 200, { page: deps.transcriptPage(threadId, callId, page) ?? null });
+    }
     if (method === "POST" && path === "/api/live/session") {
       const parsed = sessionBody.safeParse(await bodyOf(req, readBody));
       if (!parsed.success) return json(res, 400, { error: "The call request was not valid." });
       const target = deps.resolveTarget(parsed.data.botId, parsed.data.threadId);
       if (!target) return json(res, 404, { error: "That bot or chat does not exist." });
+      if (parsed.data.keepTranscript && !deps.privateTranscript(auth, target.botId, target.threadId)) return json(res, 403, { error: "A call transcript can be saved only in your private chat." });
       try {
         const device = companionDevice(req);
-        const { call, sdp } = await deps.calls.start({ auth, ...(device ? { device } : {}), ...target, client: parsed.data.client, sdp: parsed.data.sdp });
+        const { call, sdp } = await deps.calls.start({ auth, ...(device ? { device } : {}), ...target, ...(parsed.data.keepTranscript ? { keepTranscript: true } : {}), client: parsed.data.client, sdp: parsed.data.sdp });
         return json(res, 201, { call, transport: { type: "webrtc", sdp } });
       } catch (error) {
         if (error instanceof LiveCallBusyError) return json(res, 409, { error: error.message, activeCall: error.call });

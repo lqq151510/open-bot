@@ -613,8 +613,17 @@ export function webhookVisible(value: { botId?: unknown; groupId?: unknown }, vi
   return typeof value.groupId !== "string" || !value.groupId || visible.group(value.groupId);
 }
 
-export function routineVisible(value: { botId?: unknown; groupId?: unknown }, visible: VisibleSet): boolean {
+type ScopedRoutine = { pageWatch?: unknown; checks?: unknown; sourceThreadId?: unknown };
+
+export function routineHasPrivateSource(value: ScopedRoutine): boolean {
+  return Boolean(value.pageWatch || (typeof value.sourceThreadId === "string" && Array.isArray(value.checks) &&
+    value.checks.some(check => check === "calendar" || check === "mail")));
+}
+
+export function routineVisible(value: ScopedRoutine & { botId?: unknown; groupId?: unknown }, visible: VisibleSet): boolean {
   if (visible.everything) return true;
+  if (routineHasPrivateSource(value) && (typeof value.sourceThreadId !== "string" || !visible.thread(value.sourceThreadId))) return false;
+  if (typeof value.sourceThreadId === "string" && visible.hides(value.sourceThreadId)) return false;
   if (typeof value.groupId === "string" && value.groupId) return visible.group(value.groupId);
   return typeof value.botId === "string" && visible.bot(value.botId);
 }

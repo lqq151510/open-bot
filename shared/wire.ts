@@ -25,6 +25,7 @@ import type { SkillRequestCardData } from "./skill-request.ts"; import type { Ou
 import type { QuestionRequestCardData } from "./ask-question.ts";
 import type { AutomationLine, RoutineRunCardData } from "./routine-run.ts";
 import type { WidgetPayload } from "./widget.ts";
+import type { OutgoingDraft } from "./outgoing-draft.ts";
 import type { AppFromRef, AppPayload, AppPointedRef } from "./app.ts";
 import type { GroupGoalRunCardData } from "./group-goal-run.ts";
 import type { RuntimeEvent } from "./runtime-events.ts";
@@ -473,6 +474,9 @@ export interface WireMessage extends ServerTextLine, HelperIntroField, SetupCard
     | { kind: "audio"; path: string; mime: string; durationMs?: number; text?: string }
   >;
   card?: OptionCardData;
+  outgoingDraft?: OutgoingDraft;
+  /** A Gmail draft acknowledged by the connected account. threadId is Gmail's conversation ID. */
+  gmailDraft?: { botId: string; draftId: string; subject?: string; threadId?: string; status: "saved" | "sent" | "discarded" };
   /** widget rows (kind "widget"): a bot-authored UI tree. `text` is its
    * readable fallback for clients that do not know the kind. */
   widget?: WidgetPayload;

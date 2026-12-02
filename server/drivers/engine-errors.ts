@@ -6,7 +6,7 @@ import { chatNotice, noticeFailure } from "../chat-notices.ts";
 import { redactSecretsInText } from "../redact.ts";
 import { hostTimeZone } from "../turn-clock.ts";
 import { toolCountLimitFromError } from "../tool-count-limit.ts";
-import { USAGE_LIMIT } from "./retry.ts";
+import { isContextOverflow, USAGE_LIMIT } from "./retry.ts";
 import { usageLimitWait } from "./acp/quiet-status.ts";
 
 export type EngineFailureKind = "credits" | "usage_limit" | "rate_limit" | "overloaded" | "server" | "tool_schema" | "tool_count" | "refused";
@@ -160,7 +160,7 @@ function isErrorBody(body: string): boolean {
 export interface ErrorReplyFailure {
   message: string;
   text?: ServerText;
-  stopReason: "quota" | "auth_required" | "rpc_error";
+  stopReason: "quota" | "auth_required" | "rpc_error" | "context_overflow";
   setup?: true;
   limit?: "engine";
   limitResetsAt?: number;
@@ -173,6 +173,7 @@ export function errorReplyFailure(provider: string, text: string, now = Date.now
   const match = ERROR_REPLY.exec(text.trim());
   const body = match?.[2];
   if (!match || !body || !isErrorBody(body)) return null;
+  if (isContextOverflow(body)) return { ...noticeFailure("chat.notice.contextOverflow"), stopReason: "context_overflow" };
   const status = Number(match[1]);
   const waitMs = Number(match[3] ?? 0);
   const said = engineFailureKind(body, status);
@@ -198,6 +199,7 @@ export function plainFailure(provider: string, text: string): { message: string;
 export function stopFailure(stopReason: string | null | undefined, provider?: string): { message: string; text?: ServerText } | undefined {
   const reason = stopReason?.trim();
   if (!reason) return undefined;
+  if (reason === "context_overflow") return noticeFailure("chat.notice.contextOverflow");
   const name = provider?.trim();
   if (reason === "refusal") return name ? noticeFailure("chat.notice.stop.refusal", { provider: name, reason })
     : noticeFailure("chat.notice.stop.refusalGeneric", { reason });

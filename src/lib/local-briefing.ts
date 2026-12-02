@@ -1,4 +1,4 @@
-import type { BriefingInterval, LocalCalendarPreview } from "../../shared/local-briefing";
+import type { BriefingInterval, LocalCalendarPreview, LocalRainForecast } from "../../shared/local-briefing";
 import { intlLocale, t } from "./i18n";
 
 const HALF_HOUR = 30 * 60_000;
@@ -56,4 +56,32 @@ export function localBriefingText(calendar: ReturnType<typeof calendarBriefing> 
   }
   if (weather) lines.push(...(lines.length ? [""] : []), t("localBrief.weather"), weather);
   return lines.join("\n").replaceAll("<", "&lt;");
+}
+
+export const rainForecastExample = '{"format":"openbot.rain.v1","place":"Zhengzhou","timeZone":"Asia/Shanghai","unit":"mm","daily":[["2026-12-02",4.1]],"hourly":[["2026-12-02T09:00:00+08:00",60]]}';
+
+export function rainForecastLabels(forecast: LocalRainForecast) {
+  const locale = intlLocale();
+  const date = new Intl.DateTimeFormat(locale, { timeZone: "UTC", weekday: "short", month: "short", day: "numeric" });
+  const rain = new Intl.NumberFormat(locale, { style: "unit", unit: forecast.unit === "mm" ? "millimeter" : "inch", maximumFractionDigits: 2 });
+  const chance = new Intl.NumberFormat(locale, { style: "percent", maximumFractionDigits: 1 });
+  const hours = { timeZone: forecast.timeZone, hour: "numeric", minute: "2-digit" } as const;
+  const hour = new Intl.DateTimeFormat(locale, hours);
+  const exactHour = new Intl.DateTimeFormat(locale, { ...hours, timeZoneName: "shortOffset" });
+  return {
+    date: (day: string) => date.format(new Date(`${day}T00:00:00Z`)),
+    rain: (value: number | null) => value === null ? t("localBrief.rainUnavailable") : rain.format(value),
+    chance: (value: number | null) => value === null ? t("localBrief.rainUnavailable") : chance.format(value / 100),
+    hour: (at: number) => hour.format(at),
+    exactHour: (at: number) => exactHour.format(at),
+  };
+}
+
+export function rainForecastText(forecast: LocalRainForecast): string {
+  const labels = rainForecastLabels(forecast);
+  return [`${forecast.place} · ${forecast.timeZone}`, ...forecast.daily.flatMap(({ date, rainfall }) => {
+    const hours = forecast.hourly.filter((hour) => hour.date === date && hour.chance !== null);
+    const day = `${labels.date(date)} · ${t("localBrief.dailyRain")} · ${labels.rain(rainfall)}`;
+    return hours.length ? [day, `${t("localBrief.hourlyRain")} · ${hours.map(({ at, chance }) => `${labels.exactHour(at)} ${labels.chance(chance)}`).join(", ")}`] : [day];
+  })].join("\n");
 }

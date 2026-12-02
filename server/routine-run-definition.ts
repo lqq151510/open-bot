@@ -10,6 +10,8 @@ export function resolveRoutineResultsThread(
   now: number,
   sourceThreadId = routine.sourceThreadId,
 ): string | undefined {
+  if (routine.pageWatch) return routine.sourceThreadId;
+  if (routine.checkTeamBinding) return routine.checkTeamBinding.threadId;
   if (routine.target !== "bot" || !resolve) return routine.resultsThreadId;
   const destination = resolve({ ...routine, sourceThreadId }, false);
   const own = destination?.main ? undefined : destination?.threadId;

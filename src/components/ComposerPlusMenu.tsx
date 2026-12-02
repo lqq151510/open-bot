@@ -168,7 +168,7 @@ export function ApprovalChip({ choice, quiet = false }: { choice: ApprovalChoice
  * holds what its narrow composer has no room for: the thread's approval level, the call mode and where the bot works,
  * each running the handler its Advanced button runs. With attaching the only choice, the + opens the file picker.
  */
-export function ComposerPlusMenu({ onAttach, goal, teach, approval, callBotId, extraItems = [], circle = false }: {
+export function ComposerPlusMenu({ onAttach, goal, teach, approval, callBotId, allowTranscript = true, extraItems = [], circle = false }: {
   onAttach: () => void;
   /** Starts a /learn draft in the field, where the composer offers /learn. */
   teach?: () => void;
@@ -180,6 +180,7 @@ export function ComposerPlusMenu({ onAttach, goal, teach, approval, callBotId, e
   approval?: { name: string; choice: ApprovalChoice };
   /** The bot whose call button the call mode starts, as that button's own mode menu did. */
   callBotId?: string;
+  allowTranscript?: boolean;
 }) {
   const { capabilities, ready } = useDesktopCapabilities();
   const { state } = useStore();
@@ -206,7 +207,7 @@ export function ComposerPlusMenu({ onAttach, goal, teach, approval, callBotId, e
     ...(teach ? [{ key: "teach", label: t("composer.teachTask"), icon: <GraduationCap size={16} />, onSelect: teach } satisfies SidebarMenuItem] : []),
     ...extraItems,
     ...(approval ? [approvalItem(approval.name, approval.choice, simple)] : []),
-    ...(callBotId === undefined ? [] : CALL_MODES.map((entry, index): SidebarMenuItem => {
+    ...(callBotId === undefined || !circle ? [] : CALL_MODES.map((entry, index): SidebarMenuItem => {
       const unavailable = entry.id === "turns" ? turnsHelp : null;
       return {
         key: `call:${entry.id}`,
@@ -221,6 +222,8 @@ export function ComposerPlusMenu({ onAttach, goal, teach, approval, callBotId, e
         onSelect: () => requestCallStart(callBotId, entry.id),
       };
     })),
+    ...(callBotId && allowTranscript ? [{ key: "call:transcript", label: t("call.live.keepThisTranscript"), icon: <Phone size={16} />,
+      disabled: calling, onSelect: () => requestCallStart(callBotId, "live", true) } satisfies SidebarMenuItem] : []),
   ];
   const trigger = (open: boolean) => circle ? (
     <span

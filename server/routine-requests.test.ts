@@ -297,6 +297,15 @@ describe("RoutineRequestService", () => {
     expect(store.messagesFor("thread-a")[0]!.card?.subtitle).toContain("Schedule: Todo mês no último sábado às 09:00 UTC · Cron: 0 9 * * 6#L");
   });
 
+  it("writes the checked sources and their removal in the conversation's language", async () => {
+    setConversationLanguage(threadId => threadId === "thread-a" ? "zh" : undefined);
+    const { service, store } = harness();
+    const created = await service.submit({ botId: "bot-a", threadId: "thread-a", proposal: createProposal({ checks: ["mail", "calendar"] }) });
+    expect(store.messagesFor("thread-a")[0]?.card?.subtitle).toContain("运行前检查：Gmail 收件箱和Google 日历");
+    await service.propose({ botId: "bot-a", threadId: "thread-a", proposal: { action: "update", routineId: created.result!.resultId, changes: { checks: [] } } });
+    expect(store.messagesFor("thread-a").at(-1)?.card?.subtitle).toContain("已移除应用检查，例程将按计划运行。");
+  });
+
   it("keeps a monthly cron rule and its own timezone through confirmation, update, pause and resume", async () => {
     const { service, store, routines, clock } = harness(Date.parse("2026-08-28T10:00:00Z"));
     const schedule = { type: "cron" as const, expression: "0 9 1 * *", timeZone: "America/New_York" };
@@ -1919,6 +1928,28 @@ describe("a bot's own routine changes", () => {
     store.messagesFor(threadId).filter((message) => message.card && !message.card.answered && !message.card.dismissed);
   const undo = (service: RoutineRequestService, requestId: string, threadId = "ask-thread") =>
     service.undo({ botId: "bot-a", threadId, requestId });
+
+  it("preserves a routine's connected-app checks when applying, editing, and undoing a chat request", async () => {
+    const { service, routines } = own();
+    const submit = (proposal: RoutineProposalInput) => service.submit({ botId: "bot-a", threadId: "ask-thread", proposal });
+    const created = await submit(createProposal({ checks: ["mail"] }));
+    const routineId = created.result!.resultId;
+    const read = () => routines.listRoutines().find(routine => routine.id === routineId);
+    expect(read()?.checks).toEqual(["mail"]);
+    await expect(submit(createProposal({ checks: ["mail"] }))).rejects.toMatchObject({ status: 409 });
+    const changed = await submit({ action: "update", routineId, changes: { checks: ["calendar"] } });
+    expect(read()?.checks).toEqual(["calendar"]);
+    expect(undo(service, changed.requestId)).toMatchObject({ state: "undone" });
+    expect(read()?.checks).toEqual(["mail"]);
+    const removed = await submit({ action: "update", routineId, changes: { checks: [] } });
+    expect(removed.detail).toContain("App checks removed");
+    expect(read()?.checks).toBeUndefined();
+    expect(undo(service, removed.requestId)).toMatchObject({ state: "undone" });
+    const deleted = await submit({ action: "delete", routineId });
+    expect(undo(service, deleted.requestId)).toMatchObject({ state: "undone" });
+    expect(routines.listRoutines()[0]?.checks).toEqual(["mail"]);
+    await expect(submit(createProposal({ checks: ["mail"], schedule: { type: "once", at: "2027-01-01T00:00:00Z" } }))).rejects.toThrow("repeating");
+  });
 
   it("creates, updates, pauses, resumes and deletes its own routine at Ask with no open card", async () => {
     const { service, routines, store } = own();

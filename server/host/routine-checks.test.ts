@@ -59,7 +59,7 @@ function setup(options: { fenced?: boolean; may?: (app: ReadApp) => boolean } = 
     events.push(event);
     return event;
   };
-  return { checks, routine, mail, meeting, failing, several, calls, runs, reports, inbox, sorted, advance: (ms: number) => { now += ms; }, now: () => now, file: join(dir, CHECKS_FILE) };
+  return { reads, checks, routine, mail, meeting, failing, several, calls, runs, reports, inbox, sorted, advance: (ms: number) => { now += ms; }, now: () => now, file: join(dir, CHECKS_FILE) };
 }
 
 const run = (key: string, status: RoutineRun["status"], deliver?: "brief"): RoutineRun => ({
@@ -122,7 +122,7 @@ describe("a routine's checks", () => {
     s.mail("a", 5);
     s.failing.gmail = "Connected account is not ACTIVE";
     const result = await s.checks.check(s.routine({ checks: ["mail"] }), { manual: false });
-    expect(result).toEqual({ trouble: "Couldn't read Gmail. Reconnect it in Connected apps." });
+    expect(result).toEqual({ appRead: "unavailable", trouble: "Couldn't read Gmail. Reconnect it in Connected apps." });
     expect(s.reports.at(-1)!.trouble).toEqual([{ app: "gmail", signedOut: true }]);
     const reads = s.calls.length;
     s.advance(5 * MINUTE);
@@ -139,8 +139,21 @@ describe("a routine's checks", () => {
     s.several.add("gmail");
     s.failing.gmail = "Backend error 500";
     const result = await s.checks.check(s.routine({ checks: ["mail"] }), { manual: false });
-    expect(result).toEqual({ trouble: "Couldn't read Gmail. Several accounts are connected, so I read the newest one; check or reconnect it in Connected apps." });
+    expect(result).toEqual({ appRead: "unavailable", trouble: "Couldn't read Gmail. Several accounts are connected, so I read the newest one; check or reconnect it in Connected apps." });
     expect(s.reports.at(-1)!.trouble).toEqual([{ app: "gmail", signedOut: false, severalAccounts: true }]);
+  });
+
+  it("rechecks the mailbox before a day-old failure can pause it, even during its retry delay", async () => {
+    const s = setup(), since = s.now();
+    const routine = s.routine({ checks: ["mail"], unreadSince: since });
+    s.failing.gmail = "temporary service failure";
+    const day = 24 * 60 * MINUTE;
+    s.advance(day - MINUTE);
+    expect((await s.checks.check(routine, { manual: false })).appRead).toBe("unavailable");
+    delete s.failing.gmail;
+    s.advance(MINUTE);
+    expect(await s.checks.check(routine, { manual: false })).toEqual({});
+    expect(s.calls).toContain("emails");
   });
 
   it("reads nothing from an app the bot may not use", async () => {
@@ -148,6 +161,23 @@ describe("a routine's checks", () => {
     s.mail("a", 5);
     await s.checks.check(s.routine(), { manual: false });
     expect(s.calls).toEqual(["events"]);
+  });
+
+  it("distinguishes a failed connection lookup, missing setup, and a healthy empty source", async () => {
+    const s = setup();
+    const mail = s.routine({ checks: ["mail"] });
+    s.reads.connected = async () => { throw new Error("inventory unavailable"); };
+    expect((await s.checks.check(mail, { manual: true })).appRead).toBe("unavailable");
+    s.reads.connected = async () => ({ gmail: false, googlecalendar: true });
+    expect((await s.checks.check(mail, { manual: true })).appRead).toBe("setup-incomplete");
+    expect((await s.checks.check(s.routine({ checks: ["mail", "calendar"] }), { manual: true })).appRead).toBeUndefined();
+    expect(s.calls).toEqual(["events"]);
+    s.reads.connected = async () => null;
+    expect((await s.checks.check(mail, { manual: true })).appRead).toBe("setup-incomplete");
+    expect((await s.checks.check(s.routine({ checks: ["mail", "runs"] }), { manual: true })).appRead).toBeUndefined();
+    const blocked = setup({ may: () => false });
+    expect((await blocked.checks.check(mail, { manual: true })).appRead).toBe("setup-incomplete");
+    expect(blocked.calls).toEqual([]);
   });
 
   it("on an engine that cannot fence a read-and-draft run, sorts nothing but keeps the no-AI parts", async () => {
@@ -217,6 +247,20 @@ describe("a routine's checks", () => {
     s.checks.settled(run(handed!.key, "completed"));
     s.advance(15 * MINUTE);
     expect((await s.checks.check(own, { manual: false })).run).toBeUndefined();
+    expect(s.reports).toEqual([]);
+  });
+
+  it("keeps a team member's checked address, report and sorted count out of the shared brief", async () => {
+    const s = setup();
+    s.mail("private", 5);
+    const { run: handed } = await s.checks.check(s.routine({ checks: ["mail"] }), { manual: false }, {
+      key: "a".repeat(64), reads: s.reads, mayRead: () => true, visibleRun: () => false,
+    });
+    expect(s.calls).toContain("address");
+    expect(handed?.prompt).toContain("Subject private");
+    s.checks.commit(handed!.key);
+    expect(s.checks.address()).toBeUndefined();
+    expect(s.sorted).toEqual([]);
     expect(s.reports).toEqual([]);
   });
 });

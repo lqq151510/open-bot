@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { itemKey } from "../electron/cloud-send-parts.mjs";
 import { CalendarCallManager } from "./calendar-calls.ts";
-import { importedSkillHash, kindRecord, moveItems, moveKindsRoute, type MoveKindsDeps } from "./cloud-send-kinds.ts";
+import { automationSwitches, importedSkillHash, kindRecord, moveItems, moveKindsRoute, type MoveKindsDeps } from "./cloud-send-kinds.ts";
 import { readImportedSkills } from "./imported-skills.ts";
 import type { Routine, RoutineRun } from "./routines.ts";
 import { installLibrarySkill, readSkillLibraryIndex } from "./skill-library.ts";
@@ -78,6 +78,25 @@ describe("what a move compares", () => {
 });
 
 describe("My Cloud takes a routine", () => {
+  it("keeps a moved page watch paused and does not flatten an invalid watch into a periodic task", async () => {
+    const source = { url: "https://example.com/updates", fingerprint: "a".repeat(64), readAt: 10, pendingAt: 9, pausedAt: 10 };
+    const watch = routine({ sourceThreadId: "owner-chat", schedule: { type: "interval", everyMinutes: 15, anchorAt: 0 },
+      pageWatch: { cooldownMinutes: 30, sources: [{ ...source, pauseNoticeId: "12345678-1234-4000-8000-123456789abc" }] } });
+    const here = deps(HERE, { routines: () => routinesHeld([watch]) });
+    const transfer = kindRecord(here, "routine", "r1")!;
+    expect(transfer.record).toMatchObject({ enabled: false, pageWatch: watch.pageWatch });
+    expect(automationSwitches(here)).toEqual([{ key: "routine:r1", on: false }]);
+    const held = routinesHeld([routine()]);
+    const there = deps("/data", { routines: () => held });
+    expect((await take(there, "routine:r1", transfer.record)).status).toBe(200);
+    const arrived = { cooldownMinutes: 30, sources: [source] };
+    expect(held.routines[0]).toMatchObject({ enabled: false, nextRunAt: null, sourceThreadId: "owner-chat" });
+    expect(held.routines[0]?.pageWatch).toEqual(arrived);
+    expect(moveItems(here, new Set(["b1"]))[0]?.parts.def).toBe(moveItems(there, new Set(["b1"]))[0]?.parts.def);
+    expect((await take(there, "routine:r1", { ...watch, pageWatch: {} })).status).toBe(400);
+    expect(held.routines[0]?.pageWatch).toEqual(arrived);
+  });
+
   it("under its own id, switched off, with its finished runs, this computer's folder named as its own, and as its owner's", async () => {
     const cloud = mkdtempSync(join(tmpdir(), "omb-kinds-"));
     const held = routinesHeld();

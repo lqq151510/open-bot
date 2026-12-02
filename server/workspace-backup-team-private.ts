@@ -149,6 +149,8 @@ export function stripTeamPrivate(snapshot: { messages: string; runtime: string }
   const threads = [...privacy.threads];
   strip(snapshot.messages, (db) => {
     for (const table of ["messages", "thread_state", "chat_followups", "notification_log"]) deleteWhereIn(db, table, "thread_id", threads);
+    // Every saved call transcript belongs to a private chat, even if its ownership record is gone.
+    if (hasTable(db, "live_transcript_pages")) db.exec("DELETE FROM live_transcript_pages");
     // A tool's saved answer, kept only so a retried call repeats it: nothing says whose chat it came from.
     if (hasTable(db, "command_receipts")) db.exec("DELETE FROM command_receipts");
     if (!hasTable(db, "memory_files")) return;

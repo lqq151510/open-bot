@@ -132,8 +132,7 @@ function requiredApps(bots: readonly BotRecord[]) {
   return requirements;
 }
 
-/** A limit-reset schedule waits for this computer's engine sign-in, so it never travels in a package. */
-const portable = (routine: Routine) => routine.schedule.type !== "limit_reset";
+const portable = (routine: Routine) => routine.schedule.type !== "limit_reset" && !routine.pageWatch;
 
 function portableSchedule(schedule: Routine["schedule"]): PackageRoutineSchedule {
   if (schedule.type === "limit_reset") throw new Error("A limit-reset schedule is not portable");
@@ -232,7 +231,8 @@ export function createBotPackageExport(input: {
     release: "1.0.0",
     name: input.name,
     tagline: `A portable OpenBot setup with ${bots.length} ${bots.length === 1 ? "bot" : "bots"}.`,
-    summary: "Exported from OpenBot. Review the roles, rooms, playbooks, connector requirements, and paused routines before sharing or publishing.",
+    summary: "Exported from OpenBot. Review the roles, rooms, playbooks, connector requirements, and paused routines before sharing or publishing."
+      + (input.routines.some((routine) => routine.pageWatch && idToKey.has(routine.botId)) ? " Personal web page watches are left out." : ""),
     category: "Community",
     author: { name: input.authorName?.trim() || "OpenBot user" },
     license: "Unspecified",
@@ -266,6 +266,7 @@ export type TeamExportSkipReason =
   | "insecure_address"
   | "files_not_shared"
   | "lead_not_in_group_chat"
+  | "personal_page_watch"
   | "notes_too_large"
   | "skill_changed"
   | "skill_conflict"
@@ -628,6 +629,9 @@ export function createTeamPackageExport(input: TeamExportInput): TeamExportResul
     roomMembers.set(group.id, new Set(members));
   }
 
+  for (const routine of input.routines) {
+    if (routine.pageWatch && botKeys.has(routine.botId)) skipped.push({ part: `routines[${routine.name}]`, reason: "personal_page_watch" });
+  }
   const owned = input.routines.filter((routine) => botKeys.has(routine.botId) && portable(routine) &&
     (routine.target !== "room-goal" || (routine.groupId !== undefined && roomMembers.has(routine.groupId))));
   const routineKeys = stableKeys(owned, recorded?.routines, () => undefined, "routine");

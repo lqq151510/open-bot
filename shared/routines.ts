@@ -2,6 +2,7 @@
  * snapshot and the `routine` / `routine.run` live frames. */
 import type { LimitResetSchedule, LimitResetScheduleInput } from "./limit-reset.ts";
 import type { RoutineCronSchedule } from "./routine-schedule.ts";
+import type { RoutinePageWatch } from "./routine-page-watch.ts";
 import type { ModelSelection } from "./wire.ts";
 import type { ServerTextParams } from "./server-text.ts";
 
@@ -139,6 +140,7 @@ export interface Routine {
   /** Also run once each time OpenBot starts. */
   runOnStartup?: boolean;
   checks?: RoutineCheck[];
+  pageWatch?: RoutinePageWatch;
   access?: RoutineAccess;
   deliver?: RoutineDelivery;
   /** When its checks last read everything and found nothing for the AI. */
@@ -147,6 +149,10 @@ export interface Routine {
   checkTrouble?: string;
   /** Catalog key for `checkTrouble` when it is one of the server's fixed lines; `checkTrouble` keeps the English. */
   checkTroubleCode?: string;
+  /** First check in the current stretch without a successful read from any source. */
+  unreadSince?: number;
+  /** When a connected-app check paused this routine. Retained until the owner resumes it. */
+  checkPausedAt?: number;
   /** The next time its checks have something to do on time (a reminder, meeting prep): only this may keep the
    * computer awake or wake a sleeping Cloud. */
   wakeAt?: number;

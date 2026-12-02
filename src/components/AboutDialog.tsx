@@ -5,6 +5,8 @@ import {
   APP_REPOSITORY,
   DOCS_URL,
   LICENSE_URL,
+  NOTICES_URL,
+  PRIVACY_URL,
   RELEASES_URL,
   appVersion,
   openExternalLink,
@@ -72,7 +74,9 @@ export function AboutDialog({ open, onClose }: { open: boolean; onClose: () => v
           <AboutLink href={APP_REPOSITORY} label="GitHub" />
           <AboutLink href={DOCS_URL} label={t("about.docs")} />
           <AboutLink href={RELEASES_URL} label={t("about.releases")} />
+          <AboutLink href={PRIVACY_URL} label={t("about.privacy")} />
           <AboutLink href={LICENSE_URL} label={t("about.license")} />
+          <AboutLink href={NOTICES_URL} label={t("about.notices")} />
         </div>
         <button
           ref={closeRef}
@@ -89,12 +93,19 @@ export function AboutDialog({ open, onClose }: { open: boolean; onClose: () => v
 
 function AboutLink({ href, label }: { href: string; label: string }) {
   return (
-    <button
-      type="button"
-      onClick={() => void openExternalLink(href)}
+    <a
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      onClick={(event) => {
+        if (window.ogb?.openExternal) {
+          event.preventDefault();
+          void openExternalLink(href);
+        }
+      }}
       className="text-accent hover:underline"
     >
       {label}
-    </button>
+    </a>
   );
 }

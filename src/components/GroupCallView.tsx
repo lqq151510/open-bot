@@ -8,6 +8,7 @@ import { routeSpokenGroupMessage } from "@/lib/group-call";
 import { track } from "@/lib/analytics";
 import { normalizeState } from "@/lib/mascot";
 import { speaker } from "@/lib/tts";
+import { writtenCallRequest } from "@/lib/call-record";
 import { useSpeech } from "@/lib/tts/useSpeech";
 import { pushToTalkKeys, usePushToTalk } from "@/lib/push-to-talk";
 import { useStore, type Bot, type Group, type Message } from "@/state/store";
@@ -93,6 +94,7 @@ function GroupCall({ group, members }: { group: Group; members: Bot[] }) {
   defaultResponderRef.current = group.defaultResponder;
 
   const spokenIds = useRef<Set<string>>(new Set());
+  const writtenConfirmations = useRef(new Set<string>());
   const started = useRef(false);
   if (!started.current) {
     started.current = true;
@@ -402,7 +404,12 @@ function GroupCall({ group, members }: { group: Group; members: Bot[] }) {
     );
     for (const reply of replies) {
       const member = members.find((candidate) => candidate.id === reply.from?.botId);
-      enqueueSpeech(reply.text!, member);
+      const written = writtenCallRequest(messages, reply);
+      if (!written) enqueueSpeech(reply.text!, member);
+      else if (!writtenConfirmations.current.has(written)) {
+        writtenConfirmations.current.add(written);
+        enqueueSpeech(t("call.turns.writtenReply"), member);
+      }
     }
     if (!replies.length) {
       const chip = [...fresh].reverse().find((message) => message.kind === "activity" && message.tool?.spoken);

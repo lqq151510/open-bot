@@ -15,7 +15,10 @@ export function setReportsTo(store: Owners, botIds: readonly string[], email: st
   if (chiefConflict(store.bots.map((bot) => (ids.includes(bot.id) ? { ...bot, reportsTo } : bot)))) return { ok: false, reason: "chief-conflict" };
   for (const id of ids) {
     const bot = store.bot(id)!;
-    if (bot.reportsTo !== reportsTo) store.patchBot(id, { reportsTo, ...handedOver(bot, botOwner({ ...bot, reportsTo })) });
+    if (bot.reportsTo !== reportsTo) {
+      const owner = botOwner({ ...bot, reportsTo });
+      store.patchBot(id, { reportsTo, ...(owner !== botOwner(bot) ? { ownerRevision: (bot.ownerRevision ?? 0) + 1 } : {}), ...handedOver(bot, owner) });
+    }
   }
   return { ok: true, bots: ids.map((id) => store.bot(id)!) };
 }

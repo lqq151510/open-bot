@@ -454,6 +454,18 @@ describe("what Responses can answer", () => {
     expect(failureOf(seen)).toBe(expected);
   });
 
+  it("stops when the Responses event reports context overflow", async () => {
+    const canary = "fixture-only provider context";
+    const failure = { type: "response.failed", response: { status: "failed", error: { code: "context_length_exceeded", message: canary } } };
+    const f = await fixture(onResponses((response) => events(response, [created, failure])));
+    const { end, events: seen } = await f.turn();
+    expect(end).toMatchObject({ ok: false, stopReason: "context_overflow" });
+    expect(f.paths()).toEqual(["/v1/chat/completions", "/v1/responses"]);
+    expect(seen).not.toContainEqual(expect.objectContaining({ type: "turn.retrying" }));
+    expect(failureOf(seen)).toContain("Shorten the input");
+    expect(failureOf(seen)).not.toContain(canary);
+  });
+
   it("marks a really rejected key and does not fall back", async () => {
     const key = JSON.stringify({ error: { message: "Incorrect API key provided.", code: "invalid_api_key" } });
     const f = await fixture(onResponses((response) => reject(response, 401, key)));

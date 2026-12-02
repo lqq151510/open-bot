@@ -289,6 +289,18 @@ describe("whole-team export (package v2)", () => {
     };
   };
 
+  it("reports that a private page watch stays with its owner and omits it from portable packages", () => {
+    const input = fixture();
+    input.routines.push(routine("page-watch", "Page watch", "scout", { pageWatch: { cooldownMinutes: 30,
+      sources: [{ url: "https://example.com/owner-feed", fingerprint: "a".repeat(64), readAt: 1 }] } }));
+    const team = createTeamPackageExport(input);
+    expect(team.skipped).toContainEqual({ part: "routines[Page watch]", reason: "personal_page_watch" });
+    expect(team.document.package.routines?.map((routine) => routine.name)).not.toContain("Page watch");
+    const legacy = createBotPackageExport({ ...input, name: "Sales team" });
+    expect(renderBotPackageMarkdown(legacy)).toContain("Personal web page watches are left out.");
+    expect(legacy.package.routines?.map((routine) => routine.name)).not.toContain("Page watch");
+  });
+
   it("exports only the chosen team, whole, without chat history or authority", () => {
     const result = createTeamPackageExport(fixture());
     const pkg = result.document.package;

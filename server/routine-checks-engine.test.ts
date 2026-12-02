@@ -373,6 +373,36 @@ describe("routines with checks", () => {
     expect(h.manager.listRuns()[0].status).toBe("running");
   });
 
+  it("reports missing setup when testing an already-paused routine", async () => {
+    const h = harness();
+    const routine = h.watch();
+    h.answers.push({ appRead: "setup-incomplete" });
+    await past(h, CHECK_BOOT_HOLD_MS + 15 * MINUTE);
+    const paused = h.manager.listRoutines()[0]!;
+    expect(paused).toMatchObject({ enabled: false, checkTroubleCode: "routines.server.checkSetupIncomplete" });
+    h.answers.push({ appRead: "setup-incomplete" });
+    const test = h.manager.runNow(routine.id)!;
+    await h.settle();
+    expect(h.manager.listRuns().find(run => run.id === test.id)).toMatchObject({ status: "failed", error: paused.checkTrouble });
+    expect(h.manager.listRoutines()[0]).toMatchObject({ checkPausedAt: paused.checkPausedAt, enabled: false });
+  });
+
+  it("starts a fresh read window when an account hold lifts", async () => {
+    const h = harness();
+    const routine = h.watch();
+    const failed = { appRead: "unavailable", trouble: "Could not read Gmail." } as const;
+    h.answers.push(failed);
+    await past(h, CHECK_BOOT_HOLD_MS + 15 * MINUTE);
+    expect(h.manager.listRoutines()[0]?.unreadSince).toBe(h.now());
+    h.manager.holdFor(["no_engine"]);
+    h.advance(25 * 60 * MINUTE);
+    h.manager.holdFor([]);
+    h.answers.push(failed);
+    h.manager.runNow(routine.id);
+    await h.settle();
+    expect(h.manager.listRoutines()[0]).toMatchObject({ enabled: true, unreadSince: h.now() });
+  });
+
   it("Run now checks first: nothing new completes quietly, found items fill the run", async () => {
     const h = harness();
     const routine = h.watch();

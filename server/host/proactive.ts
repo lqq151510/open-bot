@@ -28,6 +28,7 @@ import { createHelperSuggestion } from "./helper-suggestion.ts";
 import { createInboxTriage } from "./inbox-triage.ts";
 import { mainChief, proactiveOwner } from "./proactive-owner.ts";
 import { createRoutineChecks } from "./routine-checks.ts";
+import type { createRoutineTeamChecks } from "./routine-team-checks.ts";
 import type { ValueKind } from "./value-ledger.ts";
 
 export { WATCH_INSTRUCTIONS, WATCH_NAME } from "./default-watch.ts";
@@ -63,6 +64,7 @@ export interface ProactiveDeps {
   dataDir: string;
   /** A hosted team workspace or a Team Cloud. */
   team: boolean;
+  teamChecks?: ReturnType<typeof createRoutineTeamChecks>;
   /** This computer's bots moved to My Cloud: nothing here is changed. */
   frozen?: () => boolean;
   /** Any Cloud (a Cloud home included): the add-a-key suggestion is never shown there. */
@@ -160,7 +162,18 @@ export function createProactive(deps: ProactiveDeps) {
   });
   /** One brief, the main agent's: a briefing routine of any other bot finds nothing to do. */
   const routineChecks: RoutineChecks = {
-    check: (routine, context) => (deps.team || (routine.deliver === "brief" && routine.botId !== owner()?.id) ? Promise.resolve({}) : checks.check(routine, context)),
+    check: async (routine, context) => {
+      if (routine.checkTeamBinding || deps.team) {
+        if (!(routine.checks?.includes("mail") || routine.checks?.includes("calendar"))) return {};
+        const sources = deps.teamChecks?.sources(routine);
+        if (!sources) return { appRead: "setup-incomplete" };
+        const result = await checks.check(routine, context, sources);
+        if (deps.teamChecks?.sources(routine)) return result;
+        if (result.run) checks.release(result.run.key);
+        return { appRead: "setup-incomplete" };
+      }
+      return routine.deliver === "brief" && routine.botId !== owner()?.id ? {} : checks.check(routine, context);
+    },
     release: checks.release,
     settled: (run) => {
       checks.settled(run);

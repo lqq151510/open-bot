@@ -171,6 +171,7 @@ export type PageResult = { ok: true; text: string } | Failure;
 export type PublicPage = { ok: true; url: URL; headers: IncomingHttpHeaders; body: Buffer } | Failure;
 
 export interface PageFetchOptions {
+  acceptUrl?: (url: URL) => boolean;
   allow?: (target: { host: string; address: string }) => boolean;
   lookup?: (host: string) => Promise<Array<{ address: string; family: number }>>;
   timeoutMs?: number;
@@ -256,6 +257,7 @@ export async function fetchPublicPage(rawUrl: string, options: PageFetchOptions 
       if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password) {
         return fail("Only an http or https address with no sign-in details can be checked.", true);
       }
+      if (options.acceptUrl && !options.acceptUrl(url)) return fail("This address cannot be checked.", true);
       const host = url.hostname.replace(/^\[|\]$/g, "");
       const literal = isIP(host);
       const addresses = literal ? [{ address: host, family: literal }] : await withinSignal(lookup(host), signal);
