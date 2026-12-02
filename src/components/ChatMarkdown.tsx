@@ -465,7 +465,12 @@ function escapeLiteralDollars(text: string): string {
   return escaped;
 }
 
+function hasMathDelimiter(text: string): boolean {
+  return text.includes("$") || text.includes("\\(") || text.includes("\\[");
+}
+
 export function normalizeMathDelimiters(text: string, imageOffsets?: Map<number, number>): string {
+  if ((!imageOffsets || !text.includes(MARKDOWN_IMAGE)) && !hasMathDelimiter(text)) return text;
   const protectedCode: Array<{ value: string; sourceOffset: number }> = [];
   const protect = (value: string, sourceOffset: number): string => {
     const token = `\u0000OMB_CODE_${protectedCode.length}\u0000`;
@@ -518,6 +523,7 @@ const normalizedCache = new Map<string, Pick<MessageScope, "imageOffsets"> & { s
 const NORMALIZED_CACHE_MAX = TRANSCRIPT_WINDOW_SIZE * 2;
 
 function normalizeMessageMarkdown(text: string) {
+  if (!text.includes("|") && !text.includes(MARKDOWN_IMAGE) && !hasMathDelimiter(text)) return { source: text, imageOffsets: undefined };
   const cached = normalizedCache.get(text);
   if (cached) return cached;
   const imageOffsets = text.includes(MARKDOWN_IMAGE) ? new Map<number, number>() : undefined;
@@ -560,6 +566,7 @@ export function ensureChatKatex(): Promise<void> {
 }
 
 function normalizedSourceHasMath(source: string): boolean {
+  if (!source.includes("$")) return false;
   for (let i = 0; i < source.length; i++) {
     if (source.charCodeAt(i) === 92) {
       i += 1;
@@ -831,6 +838,7 @@ function ChatMarkdownComponent({ text, message, sourceOffset = 0, originalOffset
   const variant = `${mathPlugin ? "math" : ""}\u0003${mentions ? `${peerSignature(mentionPeers)}\u0001${everyone ? 1 : 0}\u0001${mentionPerson?.profileName ?? ""}` : ""}\u0003${linksThreads ? `${threadListId(threads)}\u0001${currentBotId ?? ""}` : ""}\u0003${linksBots ? botCandidates.map((b) => b.name).join(",") : ""}`;
   // Markdown is a plain function of its options (no hooks), so its elements can be kept and drawn again.
   const markdown = markdownCache.render(targetText, variant, () => {
+    if (source && !/[^\p{L}\p{M}\p{N}]/u.test(source)) return <p dir={textDirection(source)}>{source}</p>;
     const remarkPlugins = [...BASE_REMARK_PLUGINS];
     if (mentions) remarkPlugins.push([remarkMentions, { peers: mentionPeers, everyone, person: mentionPerson }]);
     if (linksThreads) remarkPlugins.push(remarkThreadRefs(threads, currentBotId));

@@ -28,6 +28,11 @@ const reply = [
   "This neighboring prose must never be copied with a block.",
 ].join("\n\n");
 const blocks = `Array.from(document.querySelectorAll('.chat-md > div')).filter(element => element.querySelector('pre') && element.querySelector('button[aria-pressed]'))`;
+const firstCode = "const favouriteColour = (colour: string) => colour.toUpperCase();";
+const longWord = "閱讀記錄".repeat(8_000);
+const backgroundCode = `const reference = "${"r".repeat(2_048)}";`;
+const plainCode = `const archive = "${"a".repeat(8_192)}";`;
+const longReply = [longWord, `\`\`\`typescript\n${backgroundCode}\n\`\`\``, `\`\`\`typescript\n${plainCode}\n\`\`\``].join("\n\n");
 
 async function connect(url: string) {
   const socket = new WebSocket(url);
@@ -74,7 +79,8 @@ async function connect(url: string) {
   try {
     const tools = await ensureUiBrowser();
     if (!tools.chrome) throw new Error("This recipe needs the pinned Chrome for Testing");
-    fixture = await launchVerificationServer({ ...process.env, FAKE_CLAUDE_REPLIES: JSON.stringify([reply]) });
+    fixture = await launchVerificationServer({ ...process.env, FAKE_CLAUDE_REPLIES: JSON.stringify([reply, `\`\`\`typescript\n${firstCode}\n\`\`\``, longReply]) },
+      undefined, undefined, undefined, undefined, undefined, [], undefined, undefined, true);
     evidence = process.env.OMB_MOBILE_BLOCKS_EVIDENCE_DIR || join(process.env.OMB_UI_EVIDENCE_DIR || dirname(fixture.info.logPath), "mobile-code-blocks");
     mkdirSync(evidence, { recursive: true });
     const save = () => writeFileSync(join(evidence!, "receipt.json"), JSON.stringify(receipts, null, 2));
@@ -231,6 +237,74 @@ async function connect(url: string) {
     expect(focus.visible).toBe(true);
     expect(focus.outline).not.toBe("none");
     receipts.keyboardFocus = focus;
+    await evaluate(`document.querySelector('textarea[aria-label="Message Pepper"]').focus()`);
+    await request("Input.insertText", { text: "Show a single line of TypeScript" });
+    await request("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    await expect.poll(() => evaluate(`Array.from(document.querySelectorAll('.chat-code-block pre')).some(pre => pre.textContent === ${JSON.stringify(firstCode)})`), { timeout: 30_000 }).toBe(true);
+    await request("Page.addScriptToEvaluateOnNewDocument", { source: `
+      window.codeFrameWidths = {};
+      const findBlock = () => Array.from(document.querySelectorAll('.chat-code-block pre')).find(pre => pre.textContent === ${JSON.stringify(firstCode)});
+      const measure = pre => {
+        const box = pre.closest('.chat-code-block').getBoundingClientRect();
+        const row = pre.closest('[data-chat-bubble]').parentElement;
+        const end = Math.max(...Array.from(row.children, el => el.getBoundingClientRect().right));
+        return { x: box.x, width: box.width, end, pageWidth: document.documentElement.scrollWidth };
+      };
+      const observer = new MutationObserver(() => {
+        const pre = findBlock();
+        if (!pre) return;
+        const widths = window.codeFrameWidths;
+        widths[pre.classList.contains('shiki') ? 'coloured' : 'plain'] ??= measure(pre);
+        if (!widths.painted) requestAnimationFrame(() => { const current = findBlock(); if (current) widths.painted ??= measure(current); });
+        if (widths.plain && widths.coloured) observer.disconnect();
+      });
+      observer.observe(document, { childList: true, subtree: true });
+    ` });
+    receipts.firstCode = [];
+    for (const width of [1100, 390]) {
+      await request("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: width < 500 });
+      await request("Page.reload");
+      await expect.poll(() => evaluate("Boolean(window.codeFrameWidths?.painted && window.codeFrameWidths?.plain && window.codeFrameWidths?.coloured)"), { timeout: 30_000 }).toBe(true);
+      const frames = await evaluate("window.codeFrameWidths");
+      receipts.firstCode.push({ viewport: width, ...frames });
+      save();
+      for (const phase of ["plain", "painted", "coloured"]) {
+        expect(frames[phase].pageWidth).toBeLessThanOrEqual(width);
+        expect(frames[phase].end).toBeLessThanOrEqual(width);
+        expect(Math.abs(frames[phase].width - frames.plain.width)).toBeLessThanOrEqual(1);
+        expect(Math.abs(frames[phase].x - frames.plain.x)).toBeLessThanOrEqual(1);
+      }
+    }
+    await evaluate(`(() => {
+      window.highlightFrames = 0;
+      const OriginalWorker = window.Worker;
+      window.Worker = class extends OriginalWorker {
+        constructor(url, options) {
+          super(url, options);
+          if (!String(url).includes("code-highlight.worker")) return;
+          let pending = true;
+          this.addEventListener('message', () => { pending = false; }, {once:true});
+          const frame = () => { if (pending) { window.highlightFrames++; requestAnimationFrame(frame); } };
+          requestAnimationFrame(frame);
+        }
+      };
+      document.querySelector('textarea[aria-label="Message Pepper"]').focus();
+      return true;
+    })()`);
+    await request("Input.insertText", { text: "Show the long identifier and both code samples" });
+    await request("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    const longBlock = (prefix: string) => `Array.from(document.querySelectorAll('.chat-code-block pre')).find(pre => pre.textContent.startsWith(${JSON.stringify(prefix)}))`;
+    await expect.poll(() => evaluate(`Boolean(${longBlock("const archive =")})`), { timeout: 30_000 }).toBe(true);
+    await evaluate(`${longBlock("const reference =")}.scrollIntoView({block:'center'}); true`);
+    await expect.poll(() => evaluate(`${longBlock("const reference =")}.classList.contains('shiki')`), { timeout: 30_000 }).toBe(true);
+    expect(await evaluate("window.highlightFrames")).toBeGreaterThan(0);
+    expect(await evaluate(`${longBlock("const reference =")}.textContent`)).toBe(backgroundCode);
+    expect(await evaluate(`${longBlock("const archive =")}.classList.contains('shiki')`)).toBe(false);
+    expect(await evaluate("Array.from(document.querySelectorAll('.chat-md p')).find(p => p.textContent.startsWith('閱讀記錄'))?.textContent")).toBe(longWord);
+    const archiveBlock = await evaluate(`${blocks}.indexOf(${longBlock("const archive =")}.closest('.chat-code-block'))`);
+    await tap(archiveBlock, "copy", false);
+    await expect.poll(() => evaluate("navigator.clipboard.readText()")).toBe(plainCode);
+    receipts.backgroundFrames = await evaluate("window.highlightFrames");
     receipts.completed = true;
     save();
     console.log(`Mobile code-block evidence: ${evidence}`);

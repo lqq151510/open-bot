@@ -441,7 +441,7 @@ const Bubble = memo(function Bubble({
     <div {...{ [MESSAGE_ROW]: "" }} className={cn("group flex w-full flex-col", user ? "animate-msg-in items-end" : "items-start", simple && join?.above && SIMPLE_STACKED)}>
       {message.relay ? <RelayLabel message={message} /> : peer && <PeerLabel peer={peer} />}
       {speaker && <div className="mb-0.5 px-1 text-[12px] font-medium text-ink-secondary">{speaker}</div>}
-      <div className={cn("flex w-full items-center gap-1.5", user ? "justify-end" : "justify-start", simple && !user && "relative")}>
+      <div className={cn("flex w-full items-center gap-1.5 has-[.chat-code-block]:flex-wrap", user ? "justify-end" : "justify-start", simple && !user && "relative")}>
         {user && (
           <MessageActions
             side="user"
@@ -462,7 +462,7 @@ const Bubble = memo(function Bubble({
         <div
           data-chat-bubble={simple ? "simple" : ""}
           className={cn(
-            tabled ? "w-full" : "w-fit",
+            tabled ? "w-full" : "w-fit has-[.chat-code-block]:w-full has-[.chat-code-block]:shrink-0",
             simple ? !tabled && (user ? SIMPLE_BUBBLE_MAX : SIMPLE_BOT_BUBBLE_MAX) : "max-w-[min(var(--chat-bubble-max),var(--chat-bubble-pct))] rounded-2xl text-[15px] leading-relaxed",
             emerging && "turn-answer",
             user && webhookView

@@ -25,6 +25,7 @@ import {
   messageNeedsKatex,
 } from "./ChatMarkdown";
 import { getSnippetFileName, parseFenceInfo } from "@/lib/code-block";
+import { HIGHLIGHT_MAX_LINE } from "@/lib/code-highlighter";
 import { augmentPromptWithGrokMode } from "@/lib/grok-mode";
 import { markdownImageName, markdownImageOpenUrl } from "@/lib/markdown-image";
 import { BotEditorStore, initialState, StoreProvider } from "@/state/store";
@@ -460,6 +461,7 @@ it("requests both code palettes for skin-aware highlighting", async () => {
       lang: "text",
       themes: { light: "github-light-default", dark: "github-dark-default" },
       defaultColor: "light-dark()",
+      tokenizeMaxLineLength: HIGHLIGHT_MAX_LINE,
     }));
     await vi.waitFor(() => expect(renderToStaticMarkup(fence)).toContain("dual palette"));
   } finally {
@@ -529,7 +531,7 @@ it("leaves a block past the highlight bound as plain text and never tokenizes it
     return html;
   };
   try {
-    const atBound = "1".repeat(HIGHLIGHT_MAX_CHARS);
+    const atBound = "1\n".repeat(HIGHLIGHT_MAX_CHARS / 2);
     paint(atBound);
     await vi.waitFor(() => expect(shiki.codeToHtml).toHaveBeenCalledTimes(1));
     await vi.waitFor(() => expect(paint(atBound)).toContain('class="highlighted"'));
@@ -537,6 +539,10 @@ it("leaves a block past the highlight bound as plain text and never tokenizes it
     shiki.codeToHtml.mockClear();
     const past = `${"2".repeat(HIGHLIGHT_MAX_CHARS)}x`;
     const html = paint(past);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(shiki.codeToHtml).not.toHaveBeenCalled();
+    const singleLine = "x".repeat(HIGHLIGHT_MAX_LINE);
+    expect(paint(singleLine)).toContain(singleLine);
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(shiki.codeToHtml).not.toHaveBeenCalled();
     expect(html).not.toContain('class="highlighted"');
