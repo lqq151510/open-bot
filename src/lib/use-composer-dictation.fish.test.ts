@@ -9,7 +9,8 @@ const fixture = vi.hoisted(() => ({
   config: { savedKeys: { fishAudioKey: { configured: true } } } as unknown,
 }));
 const fish = vi.hoisted(() => {
-  const listeners = { line: undefined as undefined | ((line: unknown) => void), end: undefined as undefined | ((info: unknown) => void) };
+  const listeners = { line: undefined as undefined | ((line: unknown) => void), end: undefined as undefined | ((info: unknown) => void),
+    activity: undefined as undefined | ((activity: SpeechActivity) => void) };
   return {
     listeners,
     speechStart: vi.fn(async () => {}),
@@ -17,6 +18,7 @@ const fish = vi.hoisted(() => {
     speechFinish: vi.fn(async () => {}),
     onSpeechTranscript: (cb: (line: unknown) => void) => { listeners.line = cb; return () => {}; },
     onSpeechEnd: (cb: (info: unknown) => void) => { listeners.end = cb; return () => {}; },
+    onSpeechActivity: (cb: (activity: SpeechActivity) => void) => { listeners.activity = cb; return () => {}; },
   };
 });
 vi.mock("./fish-speech", () => ({ fishSpeech: fish }));
@@ -64,10 +66,14 @@ describe("composer dictation through Fish Audio", () => {
     expect(fish.speechFinish).toHaveBeenCalledOnce();
     expect(fish.speechStop).not.toHaveBeenCalled();
     expect(dictation.recording).toBe(true);
+    flushSync(() => fish.listeners.activity!({ kind: "transcribing" }));
+    expect(dictation.transcribing).toBe(true);
+    expect(fish.speechStart).toHaveBeenCalledOnce();
     flushSync(() => fish.listeners.line!({ partial: false, text: "hello" }));
     flushSync(() => fish.listeners.end!({ code: 0, reason: "completed" }));
     expect(typed).toEqual(["hello"]);
     expect(dictation.recording).toBe(false);
+    expect(dictation.transcribing).toBe(false);
     expect(fish.speechStop).not.toHaveBeenCalled();
   });
 
@@ -77,6 +83,18 @@ describe("composer dictation through Fish Audio", () => {
     expect(fish.speechStop).toHaveBeenCalledOnce();
     expect(fish.speechFinish).not.toHaveBeenCalled();
     expect(dictation.recording).toBe(false);
+  });
+
+  it("cancels pending transcription and ignores results from that session", () => {
+    toggle();
+    toggle();
+    flushSync(() => fish.listeners.activity!({ kind: "transcribing" }));
+    const late = fish.listeners.line!;
+    toggle();
+    flushSync(() => late({ partial: false, text: "cancelled text" }));
+    expect(fish.speechStop).toHaveBeenCalledOnce();
+    expect(dictation.recording).toBe(false);
+    expect(typed).toEqual([]);
   });
 
   it("shows the message a failed end carries", () => {

@@ -18,7 +18,7 @@ Object.defineProperty(process, "resourcesPath", { configurable: true, value: "/s
 const { startSpeech, stopSpeech, finishSpeech, speechBusy } = await import("./speech.mjs");
 
 const PAGE_GONE = ["did-navigate", "render-process-gone"];
-const launch = () => {
+const launch = (options) => {
   const events = [];
   let destroyed = false;
   const contents = Object.assign(new EventEmitter(), { send: (channel, body) => events.push({ channel, body }) });
@@ -26,7 +26,7 @@ const launch = () => {
   // Electron: a destroyed BrowserWindow throws "Object has been destroyed" when its webContents is read.
   Object.defineProperty(win, "webContents", { get: () => { if (destroyed) throw new TypeError("Object has been destroyed"); return contents; } });
   const close = () => { destroyed = true; win.emit("closed"); };
-  startSpeech(win);
+  startSpeech(win, options);
   return { ...fixture.launches.at(-1), events, win, contents, close };
 };
 const pageListeners = session => PAGE_GONE.map(event => session.contents.listenerCount(event));
@@ -55,12 +55,42 @@ describe.skipIf(process.platform !== "darwin")("native speech file transport", (
   });
 
   it("rejects results and close events from a stopped session", () => {
-    const session = launch();
+    const session = launch({ reportActivity: true });
     stopSpeech();
     expect(existsSync(session.stop)).toBe(true);
+    emit(session, { level: 0.25 });
     emit(session, { text: "停止後の認識結果", partial: false });
     session.proc.emit("close", 0);
     expect(session.events).toEqual([]);
+  });
+
+  it("retains text split across the transport's byte reads", () => {
+    const session = launch();
+    const prefix = Buffer.byteLength('{"text":"');
+    const text = "x".repeat(4095 - prefix) + "架空の文章";
+    emit(session, { text, partial: false });
+    session.proc.emit("close", 0);
+    expect(session.events[0]?.body.text).toBe(text);
+  });
+
+  it("relays only valid audio levels to a window that requested them, as activity rather than text", () => {
+    const silent = launch();
+    emit(silent, { level: 0.18 });
+    silent.proc.emit("close", 0);
+    expect(silent.args).not.toContain("--report-level");
+    expect(silent.events.map(event => event.channel)).toEqual(["speech:end"]);
+
+    const session = launch({ reportActivity: true });
+    expect(session.args).toContain("--report-level");
+    for (const level of [0, 0.18, -1, 2, "0.1"]) emit(session, { level });
+    emit(session, { text: "done", partial: false });
+    session.proc.emit("close", 0);
+    expect(session.events).toEqual([
+      { channel: "speech:activity", body: { kind: "level", level: 0 } },
+      { channel: "speech:activity", body: { kind: "level", level: 0.18 } },
+      { channel: "speech:transcript", body: { text: "done", partial: false } },
+      { channel: "speech:end", body: { code: 0, reason: "completed" } },
+    ]);
   });
 
   it("isolates a replacement session even if the older helper flushes late", () => {

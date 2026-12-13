@@ -13,7 +13,8 @@ export function useComposerDictation({ draftId, text, onText }: {
 }) {
   const { capabilities } = useDesktopCapabilities();
   const ready = listensHere(capabilities, useStore().state.config);
-  const [recording, setRecording] = useState(false);
+  const [phase, setPhase] = useState<"idle" | "recording" | "transcribing">("idle");
+  const recording = phase !== "idle";
   const [speechError, setSpeechError] = useState<ReactNode>(null);
   const draft = useRef({ id: draftId, text });
   draft.current = { id: draftId, text };
@@ -21,16 +22,21 @@ export function useComposerDictation({ draftId, text, onText }: {
   const cancel = useRef<(() => void) | null>(null);
   // Fish Audio hears the clip only at its end, so stopping the mic must finish it.
   const finish = useRef<(() => void) | null>(null);
+  const levelListeners = useRef(new Set<(level: number) => void>());
+  const subscribeLevel = useCallback((listener: (level: number) => void) => {
+    levelListeners.current.add(listener);
+    return () => { levelListeners.current.delete(listener); };
+  }, []);
   const stop = useCallback(() => {
-    cancel.current?.();
-    setRecording(false);
+    if (cancel.current) cancel.current();
+    else setPhase("idle");
   }, []);
 
   useEffect(() => {
     if (!recording) return;
     const bridge = speechBridge();
     if (!bridge || session.current.draftId !== draftId) {
-      setRecording(false);
+      setPhase("idle");
       return;
     }
     setSpeechError(null);
@@ -41,7 +47,7 @@ export function useComposerDictation({ draftId, text, onText }: {
       if (!active) return;
       active = false;
       void bridge.speechStop();
-      setRecording(false);
+      setPhase("idle");
     };
     cancel.current = cancelSession;
     finish.current = bridge === fishSpeech ? () => void fishSpeech.speechFinish() : null;
@@ -59,7 +65,7 @@ export function useComposerDictation({ draftId, text, onText }: {
     const offEnd = bridge.onSpeechEnd(({ code, reason, message }) => {
       if (!active || draft.current.id !== draftId) return;
       active = false;
-      setRecording(false);
+      setPhase("idle");
       if (code === 2) {
         setSpeechError(t("composer.dictation.macOnly"));
       } else if (code === 1) {
@@ -68,7 +74,15 @@ export function useComposerDictation({ draftId, text, onText }: {
           : t(reason === "dictation-disabled" ? "composer.dictation.disabled" : "composer.dictation.failed")));
       }
     });
-    void bridge.speechStart().catch(() => {
+    const offActivity = bridge.onSpeechActivity?.(activity => {
+      if (!active || draft.current.id !== draftId) return;
+      if (activity.kind === "level") {
+        for (const listener of levelListeners.current) listener(activity.level);
+      } else if (activity.kind === "transcribing") {
+        setPhase("transcribing");
+      }
+    });
+    void bridge.speechStart({ reportActivity: true }).catch(() => {
       if (!active) return;
       cancelSession();
       setSpeechError(t("composer.dictation.failed"));
@@ -78,6 +92,7 @@ export function useComposerDictation({ draftId, text, onText }: {
       finish.current = null;
       offTranscript();
       offEnd();
+      offActivity?.();
       if (active) {
         active = false;
         void bridge.speechStop();
@@ -86,15 +101,15 @@ export function useComposerDictation({ draftId, text, onText }: {
   }, [recording, draftId, onText]);
 
   const toggle = () => {
-    if (!ready || !speechBridge()) {
-      setSpeechError(t("composer.dictation.unavailable"));
-    } else if (recording) {
-      if (finish.current) finish.current();
+    if (recording) {
+      if (phase === "recording" && finish.current) finish.current();
       else stop();
+    } else if (!ready || !speechBridge()) {
+      setSpeechError(t("composer.dictation.unavailable"));
     } else {
       session.current = { draftId, base: text };
-      setRecording(true);
+      setPhase("recording");
     }
   };
-  return { recording, ready, speechError, toggle, stop };
+  return { recording, transcribing: phase === "transcribing", ready, speechError, subscribeLevel, toggle, stop };
 }

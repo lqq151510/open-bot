@@ -1,11 +1,11 @@
 // Take turns and dictation where the Mac's speech helper does not exist: the page records the mic, trims silence, and
-// the harness sends each clip to Fish Audio. It speaks the same five-method contract as window.ogb's speech bridge.
+// the harness sends each clip to Fish Audio. It speaks the same contract as window.ogb's speech bridge.
 import { api, ApiError } from "@/state/api";
 import { t } from "./i18n";
 import { withMicrophone } from "./microphone-preference";
 
 export type SpeechBridge = Required<
-  Pick<NonNullable<Window["ogb"]>, "speechStart" | "speechStop" | "speechFinish" | "onSpeechTranscript" | "onSpeechEnd">
+  Pick<NonNullable<Window["ogb"]>, "speechStart" | "speechStop" | "speechFinish" | "onSpeechTranscript" | "onSpeechEnd" | "onSpeechActivity">
 >;
 type Line = Parameters<Parameters<SpeechBridge["onSpeechTranscript"]>[0]>[0];
 type End = Parameters<Parameters<SpeechBridge["onSpeechEnd"]>[0]>[0];
@@ -62,7 +62,7 @@ export function createClip(frameMs = FRAME_MS) {
     push(frame: Float32Array, level: number, heard: Heard) {
       frames.push(frame);
       if (!spoke && heard === "waiting" && frames.length > lead) frames = frames.slice(-lead);
-      if (heard !== "waiting") spoke = true;
+      if (heard === "speaking") spoke = true;
       if (level > SPEECH_RMS) lastLoud = frames.length - 1;
     },
     get spoke() {
@@ -103,17 +103,19 @@ type Mic = { stream: MediaStream; context: AudioContext; source: MediaStreamAudi
 type Session =
   | { phase: "idle" }
   | { phase: "opening" }
-  | { phase: "listening"; mic: Mic; clip: ReturnType<typeof createClip> }
+  | { phase: "listening"; mic: Mic; clip: ReturnType<typeof createClip>; reportActivity: boolean }
   | { phase: "transcribing"; abort: AbortController };
 
 const transcriptListeners = new Set<(line: Line) => void>();
 const endListeners = new Set<(info: End) => void>();
+const activityListeners = new Set<(activity: SpeechActivity) => void>();
 // Every start, stop and finish bumps this, so a late mic grant or upload can never speak for the next session.
 let generation = 0;
 let session: Session = { phase: "idle" };
 
 const emitTranscript = (line: Line) => Array.from(transcriptListeners).forEach((fn) => fn(line));
 const emitEnd = (info: End) => Array.from(endListeners).forEach((fn) => fn(info));
+const emitActivity = (activity: SpeechActivity) => Array.from(activityListeners).forEach(fn => fn(activity));
 const completed = (): End => ({ code: 0, reason: "completed" });
 
 function release(mic: Mic) {
@@ -161,7 +163,7 @@ async function upload(gen: number, frames: Float32Array[], abort: AbortControlle
 
 function finishCapture(gen: number) {
   if (gen !== generation || session.phase !== "listening") return;
-  const { mic, clip } = session;
+  const { mic, clip, reportActivity } = session;
   release(mic);
   if (!clip.spoke) {
     session = { phase: "idle" };
@@ -169,6 +171,7 @@ function finishCapture(gen: number) {
   }
   const abort = new AbortController();
   session = { phase: "transcribing", abort };
+  if (reportActivity) emitActivity({ kind: "transcribing" });
   void upload(gen, clip.frames(), abort);
 }
 
@@ -193,6 +196,7 @@ export const fishSpeech: SpeechBridge = {
     }
     if (gen !== generation) return release(mic);
     const endpointed = options?.endpointMs !== undefined;
+    const reportActivity = options?.reportActivity === true;
     const hear = createEndpointer(options?.endpointMs);
     const clip = createClip();
     let announced = false;
@@ -202,6 +206,7 @@ export const fishSpeech: SpeechBridge = {
       const level = rms(frame);
       const heard = hear(level);
       clip.push(frame, level, heard);
+      if (reportActivity && Number.isFinite(level)) emitActivity({ kind: "level", level: Math.min(1, level) });
       if (endpointed && !announced && heard !== "waiting") {
         announced = true;
         emitTranscript({ partial: true, text: "…" });
@@ -211,7 +216,7 @@ export const fishSpeech: SpeechBridge = {
     mic.source.connect(mic.processor);
     mic.processor.connect(mic.context.destination);
     void mic.context.resume().catch(() => {});
-    session = { phase: "listening", mic, clip };
+    session = { phase: "listening", mic, clip, reportActivity };
   },
   async speechStop() {
     teardown();
@@ -230,5 +235,9 @@ export const fishSpeech: SpeechBridge = {
   onSpeechEnd(cb) {
     endListeners.add(cb);
     return () => endListeners.delete(cb);
+  },
+  onSpeechActivity(cb) {
+    activityListeners.add(cb);
+    return () => activityListeners.delete(cb);
   },
 };

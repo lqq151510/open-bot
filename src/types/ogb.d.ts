@@ -25,6 +25,7 @@ const __APP_VERSION__: string;
   type DesktopSharedFolder = import("../../electron/computer-sharing.mjs").SharedFolder;
   type DesktopComputerSharing = import("../../electron/computer-sharing.mjs").SharingState;
   type DesktopLendingActivity = import("../../electron/computer-sharing.mjs").LendingActivityEntry;
+  type SpeechActivity = { kind: "level"; level: number } | { kind: "transcribing" };
 
   type DesktopCapabilities = {
     host: {
@@ -342,7 +343,7 @@ const __APP_VERSION__: string;
       };
       /** Start native dictation. Call mode supplies endpointMs so silence
        * finalizes a turn; composer dictation omits it and remains manual. */
-      speechStart(options?: { endpointMs?: number }): Promise<void>;
+      speechStart(options?: { endpointMs?: number; reportActivity?: boolean }): Promise<void>;
       localCalendar?: import("../../shared/local-briefing").LocalCalendarBridge;
       localPhotos?: import("../../shared/local-photos").LocalPhotosBridge;
       speechStop(): Promise<void>;
@@ -356,6 +357,8 @@ const __APP_VERSION__: string;
         cb: (line: { partial?: boolean; text?: string; error?: string }) => void,
       ): () => void;
       onSpeechEnd(cb: (info: { code: number | null; reason?: string; message?: string }) => void): () => void;
+      /** Optional on older shells; the level is the existing capture's RMS amplitude from 0 to 1. */
+      onSpeechActivity?(cb: (activity: SpeechActivity) => void): () => void;
       /** Absolute path of a dropped File ("" when the drag carried no
        * file on disk). Absent in older builds of the shell. */
       getPathForFile?(file: File): string;

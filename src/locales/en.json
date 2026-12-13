@@ -2937,6 +2937,8 @@
   "composer.dictation.stop": "Stop dictation",
   "composer.dictation.stopHint": "Stop dictation (Esc)",
   "composer.dictation.hint": "Dictate",
+  "composer.dictation.transcribing": "Transcribing…",
+  "composer.dictation.cancelTranscription": "Cancel transcription",
   "composer.failed.notSent": "Not sent: “{text}”",
   "composer.failed.attachment": "attachment",
   "composer.failed.dismiss": "Dismiss",

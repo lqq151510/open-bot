@@ -14,6 +14,7 @@ let normalize = createSpeechTranscript();
 const listeners = new Set<(line: Line) => void>();
 const oldListeners = new Set<(line: Line) => void>();
 const ends = new Set<(info: { code: number }) => void>();
+const activity = new Set<(event: SpeechActivity) => void>();
 let starts = 0;
 let stops = 0;
 let capturing = false;
@@ -28,11 +29,13 @@ window.ogb = {
     return () => listeners.delete(cb);
   },
   onSpeechEnd: (cb: (info: { code: number }) => void) => { ends.add(cb); return () => ends.delete(cb); },
+  onSpeechActivity: (cb: (event: SpeechActivity) => void) => { activity.add(cb); return () => activity.delete(cb); },
 } as unknown as typeof window.ogb;
 
 Object.assign(window, { dictationFixture: {
   stats: () => ({ starts, stops, capturing }),
   hear: (line: Line) => { for (const cb of listeners) cb(normalize(line)); },
+  level: (level: number) => { if (capturing) for (const cb of activity) cb({ kind: "level", level }); },
   late: (text: string) => { for (const cb of oldListeners) cb({ text, partial: true }); },
 } });
 

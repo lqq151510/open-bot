@@ -54,6 +54,7 @@ describe("native dictation in the real composer", () => {
 
   beforeEach(() => {
     vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 404 })));
     vi.spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(() => {});
     speechStop = vi.fn().mockResolvedValue(undefined);
     speechStart = vi.fn().mockResolvedValue(undefined);
@@ -61,6 +62,7 @@ describe("native dictation in the real composer", () => {
       speechStart, speechStop,
       onSpeechTranscript: (cb: typeof transcript) => { transcript = cb; return vi.fn(); },
       onSpeechEnd: (cb: typeof end) => { end = cb; return vi.fn(); },
+      onSpeechActivity: () => vi.fn(),
     } as unknown as typeof window.ogb;
     restoreComposerDraft(draftId, { text: "", attachments: [] });
     container = document.createElement("div");
@@ -131,6 +133,17 @@ describe("native dictation in the real composer", () => {
     expect(input().value).toBe("最初の文章。");
     hear("追加の文章。");
     expect(input().value).toBe("最初の文章。 追加の文章。");
+  });
+
+  it("keeps the same focused stop button if the bot becomes busy and can stop with Escape", () => {
+    const stop = button(t("composer.dictation.stop"))!;
+    stop.focus();
+    flushSync(() => root.render(createElement(Composer, { bot: { ...bot, busy: true } })));
+    expect(button(t("composer.dictation.stop"))).toBe(stop);
+    expect(document.activeElement).toBe(stop);
+    flushSync(() => stop.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    expect(speechStop).toHaveBeenCalledOnce();
+    expect(button(t("composer.dictation.stop"))).toBeNull();
   });
 
   it("does not overwrite a manual draft edit", () => {

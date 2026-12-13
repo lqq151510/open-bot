@@ -58,6 +58,14 @@ describe("clip", () => {
     expect(clip.frames()).toEqual([]);
   });
 
+  it("is still empty when a silent capture reaches its time limit", () => {
+    const clip = createClip();
+    const feed = createEndpointer(undefined, 60_000);
+    fill(clip, feed, [0, 0, 0, 0, 0]);
+    expect(clip.spoke).toBe(false);
+    expect(clip.frames()).toEqual([]);
+  });
+
   it("keeps about 400 ms before speech and a short tail after it", () => {
     const clip = createClip();
     fill(clip, createEndpointer(850), [...Array(60).fill(0), ...Array(10).fill(0.2), ...Array(14).fill(0)]);
@@ -162,6 +170,26 @@ describe("Fish Audio listener", () => {
     expect(sent.api).not.toHaveBeenCalled();
     expect(ends).toEqual([{ code: 0, reason: "completed" }]);
     expect(tracksStopped).toBe(1);
+  });
+
+  it("reports real input levels and switches to transcribing only for nonempty manual clips", async () => {
+    const activity: SpeechActivity[] = [];
+    offs.push(fishSpeech.onSpeechActivity(event => activity.push(event)));
+    await fishSpeech.speechStart({ reportActivity: true });
+    feed(quiet, 5);
+    await fishSpeech.speechFinish();
+    expect(activity).toEqual(Array(5).fill({ kind: "level", level: 0 }));
+    expect(sent.api).not.toHaveBeenCalled();
+
+    await fishSpeech.speechStart({ reportActivity: true });
+    feed(loud, 5);
+    expect(activity.at(-1)).toEqual({ kind: "level", level: expect.closeTo(0.2) });
+    await fishSpeech.speechFinish();
+    expect(activity.at(-1)).toEqual({ kind: "transcribing" });
+    await settle();
+    expect(sent.api).toHaveBeenCalledOnce();
+    expect(lines).toEqual([{ partial: false, text: "hello bot" }]);
+    expect(tracksStopped).toBe(2);
   });
 
   it("ends a turn with no text without a final line, so a call listens once", async () => {

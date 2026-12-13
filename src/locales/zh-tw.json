@@ -2903,6 +2903,8 @@
   "composer.dictation.stop": "停止語音輸入",
   "composer.dictation.stopHint": "停止語音輸入（Esc）",
   "composer.dictation.hint": "語音輸入",
+  "composer.dictation.transcribing": "正在轉錄…",
+  "composer.dictation.cancelTranscription": "取消轉錄",
   "composer.failed.notSent": "未送出：「{text}」",
   "composer.failed.attachment": "附件",
   "composer.failed.dismiss": "關閉",

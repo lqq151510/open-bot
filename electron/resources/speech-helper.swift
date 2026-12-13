@@ -2,6 +2,7 @@
 //   {"partial":true,"text":"…"}   while recognizing
 //   {"partial":false,"text":"…"}  final result, then exit 0
 //   {"error":"…"}                 then exit 1
+//   {"level":0.08}                at most every 100 ms with --report-level
 // Runs until the final result or a per-session stop marker. Launched by
 // electron/speech.mjs as this background app bundle so macOS can resolve the
 // microphone and speech purpose strings in its Info.plist.
@@ -14,6 +15,7 @@
 //
 // `--finish-on-release control,option` finishes recognition once any of the
 // listed modifiers (control, option, shift, command) is no longer held.
+import Accelerate
 import AVFoundation
 import CoreGraphics
 import Foundation
@@ -54,6 +56,8 @@ let finishFile: String? = {
   guard let index = args.firstIndex(of: "--finish-file"), index + 1 < args.count else { return nil }
   return args[index + 1]
 }()
+
+let reportLevel = CommandLine.arguments.contains("--report-level")
 
 func releaseModifiers(_ list: String) -> CGEventFlags? {
   var flags = CGEventFlags()
@@ -212,8 +216,20 @@ SFSpeechRecognizer.requestAuthorization { status in
     }
     endpointer?.start()
   }
+  var lastLevelAt: UInt64 = 0
   node.installTap(onBus: 0, bufferSize: 1024, format: node.outputFormat(forBus: 0)) { buffer, _ in
     request.append(buffer)
+    guard reportLevel, buffer.frameLength > 0, let samples = buffer.floatChannelData?[0] else { return }
+    let now = DispatchTime.now().uptimeNanoseconds
+    guard now - lastLevelAt >= 100_000_000 else { return }
+    lastLevelAt = now
+    var amplitude: Float = 0
+    vDSP_rmsqv(samples, vDSP_Stride(buffer.stride), &amplitude, vDSP_Length(buffer.frameLength))
+    guard amplitude.isFinite else { return }
+    let level = Double(min(1, amplitude))
+    DispatchQueue.main.async {
+      if !audioFinished { emit(["level": level]) }
+    }
   }
   do {
     engine.prepare()

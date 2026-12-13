@@ -340,6 +340,11 @@ const bridge = {
     ipcRenderer.on("speech:end", handler);
     return () => ipcRenderer.removeListener("speech:end", handler);
   },
+  onSpeechActivity: (cb) => {
+    const handler = (_event, activity) => cb(activity);
+    ipcRenderer.on("speech:activity", handler);
+    return () => ipcRenderer.removeListener("speech:activity", handler);
+  },
   talkShortcut: {
     state: () => ipcRenderer.invoke("talk-shortcut:state"),
     set: (change) => ipcRenderer.invoke("talk-shortcut:set", {

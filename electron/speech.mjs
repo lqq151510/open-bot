@@ -3,7 +3,9 @@ import { spawn } from "node:child_process";
 import {
   existsSync,
   mkdtempSync,
-  readFileSync,
+  closeSync,
+  openSync,
+  readSync,
   rmSync,
   statSync,
   unwatchFile,
@@ -11,6 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { app } from "electron";
 import { createSpeechTranscript } from "./speech-transcript.mjs";
@@ -59,6 +62,7 @@ function speechTarget(target) {
   return {
     owner: target,
     transcript: (line) => send("speech:transcript", line),
+    activity: (activity) => send("speech:activity", activity),
     end: (info) => send("speech:end", info),
     replaced: () => {},
     whenGone: (listener) => {
@@ -92,6 +96,8 @@ export function startSpeech(target, options = {}) {
     ? Math.min(5_000, Math.max(250, Math.round(requested)))
     : 0;
   const args = endpointMs ? ["--endpoint-ms", String(endpointMs)] : [];
+  const reportActivity = options?.reportActivity === true && Boolean(sink.activity);
+  if (reportActivity) args.push("--report-level");
   const release = [...new Set(Array.isArray(options?.finishOnRelease) ? options.finishOnRelease : [])]
     .filter((name) => RELEASE_MODIFIERS.includes(name));
   if (release.length) args.push("--finish-on-release", release.join(","));
@@ -151,17 +157,24 @@ export function startSpeech(target, options = {}) {
   let reportedError = null;
   let completed = false;
   const transcript = createSpeechTranscript();
+  const decoder = new StringDecoder("utf8");
+  const bytes = Buffer.alloc(4096);
 
   const drain = () => {
-    let content;
+    if (child !== speechSession) return;
+    let fd;
     try {
-      content = readFileSync(outputPath, "utf8");
+      fd = openSync(outputPath, "r");
+      let count;
+      while ((count = readSync(fd, bytes, 0, bytes.length, offset)) > 0) {
+        offset += count;
+        buf += decoder.write(bytes.subarray(0, count));
+      }
     } catch {
       return;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
     }
-    if (content.length <= offset) return;
-    buf += content.slice(offset);
-    offset = content.length;
     let nl;
     while ((nl = buf.indexOf("\n")) !== -1) {
       const line = buf.slice(0, nl).trim();
@@ -169,6 +182,12 @@ export function startSpeech(target, options = {}) {
       if (!line) continue;
       try {
         const parsed = JSON.parse(line);
+        if ("level" in parsed) {
+          if (reportActivity && parsed.level >= 0 && parsed.level <= 1 && Number.isFinite(parsed.level)) {
+            sink.activity({ kind: "level", level: parsed.level });
+          }
+          continue;
+        }
         if (typeof parsed.error === "string") reportedError = parsed.error;
         if (parsed.partial === false && typeof parsed.text === "string") completed = true;
         // A stopped or replaced helper can flush one last chunk: never into the session that replaced it.

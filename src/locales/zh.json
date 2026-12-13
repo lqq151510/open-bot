@@ -2784,6 +2784,8 @@
   "composer.dictation.stop": "停止听写",
   "composer.dictation.stopHint": "停止听写（Esc）",
   "composer.dictation.hint": "听写",
+  "composer.dictation.transcribing": "正在转写…",
+  "composer.dictation.cancelTranscription": "取消转写",
   "composer.failed.notSent": "未发送：「{text}」",
   "composer.failed.attachment": "附件",
   "composer.failed.dismiss": "忽略",
