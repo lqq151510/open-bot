@@ -1,3 +1,8 @@
+import { SkillActions } from "./SkillActions";
+import { SkillFeedbackForm } from "./SkillFeedbackForm";
+import { SkillHistory } from "./SkillHistory";
+import type { SkillQuality, SkillUsage } from "../../../shared/skill-insights";
+import { SkillConflicts, SkillInsights } from "./SkillInsights";
 import { BookOpen, Trash2 } from "lucide-react";
 import { t } from "@/lib/i18n";
 import { skillImportLines } from "@/lib/skill-import";
@@ -14,10 +19,24 @@ import { WriteCommandCard } from "./WriteCommandCard";
 import { Select } from "../Select";
 
 export interface ManagedSkill {
+  archivedAt?: number;
+  reactivatedAt?: number;
+  observation?: import("../../../shared/skill-health").SkillObservation;
+  checkStatus?: import("../../../shared/skill-health").CheckStatus;
+  draftStatus?: import("../../../shared/skill-health").CheckStatus;
+  matching?: import("../../../shared/skill-insights").MatchPreference;
+  matchRevision?: string;
+  conflicts?: import("../../../shared/skill-insights").SkillConflict[];
   name: string;
   description: string;
   enabled: boolean;
   source: string;
+  importedAt?: string;
+  usage?: SkillUsage;
+  quality?: SkillQuality;
+  historyAvailable?: boolean;
+  feedbackRevision?: string;
+  feedback?: import("../../../shared/skill-insights").SkillFeedback;
   warnings: string[];
   /** "imported": one copy brought in from this computer for every bot, switched per bot and never removed from one.
    * "native": loaded by the bot's engine from a skills folder of its own; changed only there. */
@@ -30,6 +49,8 @@ interface LibraryPoolSkill {
 }
 
 interface StagedSkillSummary {
+  conflicts?: import("../../../shared/skill-insights").SkillConflict[];
+  source?: string;
   id: string;
   name: string;
   gist: string;
@@ -37,6 +58,9 @@ interface StagedSkillSummary {
 
 export function useManagedSkills(bot: Bot) {
   const { request: api } = useBotEditor();
+  const [loadedFor, setLoadedFor] = useState(bot.id);
+  const reviewState = bot.messages.filter(message => message.card?.skillRequest)
+    .map(message => [message.id, message.card?.answered].join(":")).join("|");
   const [skills, setSkills] = useState<ManagedSkill[]>([]);
   const [assignedSkills, setAssignedSkills] = useState<string[]>([]);
   const [libraryPool, setLibraryPool] = useState<LibraryPoolSkill[]>([]);
@@ -57,6 +81,7 @@ export function useManagedSkills(bot: Bot) {
         assignedSkills?: string[];
       };
       if (cancelled?.()) return;
+      setLoadedFor(bot.id);
       setSkills(result.skills ?? []);
       setStaged(result.staged ?? []);
       setLibraryPool(result.library ?? []);
@@ -72,13 +97,16 @@ export function useManagedSkills(bot: Bot) {
 
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
-    setReviewing(null);
+    if (bot.busy && loadedFor === bot.id && !loading) return;
+    if (loadedFor !== bot.id) {
+      setLoading(true);
+      setReviewing(null);
+    }
     void refresh(() => cancelled);
     return () => {
       cancelled = true;
     };
-  }, [bot.id]);
+  }, [bot.id, reviewState, bot.busy]);
 
   const putAssignments = async (name: string, remove = false) => {
     const listing = (await api(`/api/bots/${bot.id}/skills`)) as { assignedSkills?: string[] };
@@ -159,7 +187,7 @@ export function useManagedSkills(bot: Bot) {
   };
 
   return {
-    skills, staged, loading, working, setWorking, error, setError, reviewing, setReviewing, refresh, toggle, enableReviewed,
+    skills: loadedFor === bot.id ? skills : [], staged: loadedFor === bot.id ? staged : [], loading, working, setWorking, error, setError, reviewing, setReviewing, refresh, toggle, enableReviewed,
     libraryPool, addFromLibrary, setAddFromLibrary, assignmentBusy, putAssignments, addToBot,
   };
 }
@@ -496,6 +524,13 @@ export function SkillsSection({ bot }: { bot: Bot }) {
                   )}
                 </div>
                 <div className="mt-1 truncate text-[11px] text-ink-secondary" title={skill.source}>{t("skills.source", { source: skill.source })}</div>
+                <SkillConflicts issues={skill.conflicts} />
+                <SkillInsights quality={skill.quality} usage={skill.usage} />
+                {skill.feedbackRevision && <SkillFeedbackForm key={JSON.stringify([bot.id, skill.feedbackRevision, skill.feedback])} botId={bot.id} name={skill.name}
+                  revision={skill.feedbackRevision} feedback={skill.feedback} refresh={refresh} />}
+                <SkillActions key={JSON.stringify([bot.id, bot.threadId, skill.name, skill.matchRevision, skill.feedback, staged?.length])}
+                  bot={bot} skill={skill} skills={skills} pending={Boolean(staged?.some(item => item.name === skill.name))} refresh={refresh} />
+                {skill.historyAvailable && <SkillHistory key={bot.id + skill.name} botId={bot.id} name={skill.name} busy={bot.busy} refresh={refresh} />}
                 {skill.warnings.length > 0 && (
                   <div className="mt-1 text-[11px] text-warning">{skill.warnings.join(" · ")}</div>
                 )}

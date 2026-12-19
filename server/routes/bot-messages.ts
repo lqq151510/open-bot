@@ -1,3 +1,4 @@
+import { isSkillName } from "../../shared/skill-md.ts";
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
@@ -71,7 +72,7 @@ export interface BotMessageRouteDeps {
   directSendRefusal(botId: string, threadId: string): { status: number; body: Record<string, unknown> } | null;
   startTurn(botId: string, text: string, opts?: {
     threadId?: string; replyTo?: Message; sendId?: string; sender?: ResolvedSender; trigger?: UsageTrigger; relayed?: boolean;
-    dataContext?: DataContext; compactOnly?: boolean; cardContinuation?: boolean; editedMessageId?: string;
+    dataContext?: DataContext; compactOnly?: boolean; cardContinuation?: boolean; editedMessageId?: string; skipSkill?: string;
     approvalPerson?: string | null;
     effort?: import("../../shared/wire.ts").EffortLevel;
   }): Promise<Message>;
@@ -485,6 +486,10 @@ export function createBotMessageRoutes(deps: BotMessageRouteDeps): RouteHandler 
       if (textRefused) return json(res, 400, { error: textRefused });
       const text = String(body.text ?? "").trim();
       if (!text) return json(res, 400, { error: "text required" });
+      const skipSkill = body.skipSkill;
+      if (skipSkill !== undefined && (typeof skipSkill !== "string" || !isSkillName(skipSkill))) {
+        return json(res, 400, { error: "Invalid skill name" });
+      }
       const threadMessages = store.messagesFor(bot.threadId);
       const source = threadMessages.find((msg) => msg.id === messageId);
       if (!source || source.role !== "user" || source.kind !== "text") {
@@ -518,7 +523,7 @@ export function createBotMessageRoutes(deps: BotMessageRouteDeps): RouteHandler 
       const quoted = source.replyToId ? resolveReplyTarget(bot.threadId, source.replyToId) : undefined;
       const replyTo: ReplyTarget | undefined = quoted && source.reaction && text === source.text ? { ...quoted, reactedWith: source.reaction } : quoted;
       const dataContext = parseDataContext(body.dataContext) ?? (text === source.text ? source.dataContext : undefined);
-      const message = await startTurn(bot.id, text, { threadId: bot.threadId, editedMessageId: messageId, replyTo, sendId, trigger: usageTriggerFor(auth), dataContext,
+      const message = await startTurn(bot.id, text, { threadId: bot.threadId, editedMessageId: messageId, ...(skipSkill ? { skipSkill } : {}), replyTo, sendId, trigger: usageTriggerFor(auth), dataContext,
         ...(readTurnEffort(body.effort) ? { effort: readTurnEffort(body.effort) } : {}),
         sender: messageSender(auth), approvalPerson: deps.approvalPerson(auth) ?? null });
       return json(res, 202, { ok: true, message });

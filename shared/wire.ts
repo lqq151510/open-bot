@@ -345,6 +345,8 @@ export interface WireBot extends DefaultBotFields, BotAccessFields {
   xResearch?: boolean;
   /** Whether this bot uses native memory. Absent/true = enabled. */
   memoryEnabled?: boolean;
+  /** Personal learning policy under the account master switch. Absent follows the account. */
+  skillLearning?: { mode: "inherit" | "off" | "confirm"; steps?: number };
   /** Queue direct-chat messages behind outstanding delegated work. */
   parkDirectMessages?: boolean;
   /** true after an edit/branch-switch rewound the visible conversation. */
@@ -551,6 +553,7 @@ export interface WireMessage extends ServerTextLine, HelperIntroField, SetupCard
   requestPending?: boolean;
   /** The last assistant text item from a settled provider turn. */
   turnTerminal?: boolean;
+  skillUses?: Array<{ name: string; via: "command" | "read"; match?: { nameHits: number; descriptionHits: number } }>;
   turnCompletedAt?: number; savedSteps?: SavedStepsMark;
   /** screen messages: a frame of the bot's computer (base64 image) */
   png?: string;

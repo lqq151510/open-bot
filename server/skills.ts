@@ -10,16 +10,20 @@ import {
   openSync,
   readdirSync,
   readFileSync,
-  readlinkSync,
-  realpathSync,
   renameSync,
   rmSync,
-  symlinkSync,
-  unlinkSync,
 } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { join } from "node:path";
 import { z } from "zod";
 
+import type { LearnedSkillHistory, LearnedSkillVersion } from "../shared/skill-insights.ts";
+import { archiveVersion, archivedVersion, discardArchives, historyIds, HISTORY_LIMIT, versionId } from "./skill-history.ts";
+import { skillConflicts, pathId, type IndexedSkill } from "./skill-match.ts";
+import { removeTrials } from "./skill-trial-store.ts";
+import { ratingsForBot, saveFeedback } from "./skill-feedback.ts";
+import { AUTOMATIC_REVIEW_SOURCE } from "../shared/learn-request.ts";
+import type { LearningEvent } from "../shared/skill-insights.ts";
+import { dailyUsageForBot, usageForBot } from "./skill-usage.ts";
 import { writeFileAtomic } from "./atomic.ts";
 import { DATA_DIR } from "./config.ts";
 import { redactSecretsInText } from "./redact.ts";
@@ -28,7 +32,7 @@ import {
 } from "./skill-folder.ts";
 import { LEARN_SOURCE_PREFIX } from "./skill-learn.ts";
 import { libraryDescriptionsAt, librarySkillFilePath, listLibrarySkills, type LibrarySkillListing } from "./skill-library.ts";
-import { readManagedLinks, writeManagedLinks } from "./skill-link-registry.ts";
+import { syncNativeLinks } from "./skill-native-links.ts";
 import {
   directoryEntryState, entryExistsWithoutFollowing, formatKb, isSkillReferencePath, learnedSkillDirectoryMatches, publishReviewedRevision,
   readReferenceFiles, referenceLimitError, referencePathError, REFERENCES_ADVICE, skillReferencesSha256, STAGED_SKILL_FILE_MAX_BYTES,
@@ -53,6 +57,9 @@ const loggedIndexOmissions = new Map<string, string>();
 export const MAX_STAGED_SKILLS = 20;
 export const STAGED_GIST_MAX = 240;
 interface SkillManifestEntry {
+  archivedAt?: number;
+  reactivatedAt?: number;
+  matching?: "prefer" | "manual";
   description: string;
   enabled: boolean;
   source: string;
@@ -69,6 +76,9 @@ interface SkillManifestEntry {
   github?: GitHubSkillOrigin;
   /** Replay guard for a crash between promotion and card settlement. Never exposed to agents. */
   appliedStageId?: string;
+  history?: string[];
+  changeGist?: string;
+  restoredFrom?: string;
   storageRevision?: string;
   package?: SkillPackageStamp;
 }
@@ -87,6 +97,8 @@ interface SkillManifest {
 }
 
 const skillManifestEntrySchema = z.object({
+  archivedAt: z.number().optional(),
+  reactivatedAt: z.number().optional(),
   description: z.string(),
   enabled: z.boolean(),
   source: z.string(),
@@ -99,7 +111,11 @@ const skillManifestEntrySchema = z.object({
   referencesSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   ...skillFolderRecordSchema,
   github: githubSkillOriginSchema.optional(),
+  matching: z.enum(["prefer", "manual"]).optional(),
   appliedStageId: z.string().optional(),
+  history: historyIds.optional(),
+  changeGist: z.string().optional(),
+  restoredFrom: z.string().optional(),
   storageRevision: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   package: z.object({
     installId: z.string().regex(/^[a-f0-9]{32}$/),
@@ -159,34 +175,6 @@ function skillTarget(root: string, name: string, entry: SkillManifestEntry): str
 }
 
 /** Checks each app-created level without following symlinks before scanning or creating below it. */
-function nativeLinkDirectory(root: string, relative: string, create: boolean): string | null {
-  const [family, leaf] = relative.split("/");
-  if (!family || !leaf) return null;
-  const familyDir = join(root, family);
-  let familyState = directoryEntryState(familyDir);
-  if (familyState === "missing" && create) {
-    try {
-      mkdirSync(familyDir, { mode: 0o700 });
-    } catch {
-      return null;
-    }
-    familyState = directoryEntryState(familyDir);
-  }
-  if (familyState !== "directory") return null;
-
-  const linkDir = join(familyDir, leaf);
-  let linkState = directoryEntryState(linkDir);
-  if (linkState === "missing" && create) {
-    try {
-      mkdirSync(linkDir, { mode: 0o700 });
-    } catch {
-      return null;
-    }
-    linkState = directoryEntryState(linkDir);
-  }
-  return linkState === "directory" ? linkDir : null;
-}
-
 /** Approval and enablement state stays outside the bot's working directory. */
 function skillStateDir(botId: string): string {
   return join(DATA_DIR, "skill-state", botId);
@@ -225,7 +213,8 @@ function readManifest(botId: string): SkillManifest {
   for (const [name, entry] of Object.entries(legacy)) {
     // No workspace-authored bit may carry enablement into secure state.
     const {
-      appliedStageId: _appliedStageId,
+      history: _history, changeGist: _changeGist, restoredFrom: _restoredFrom,
+      matching: _matching, appliedStageId: _appliedStageId,
       storageRevision: _storageRevision,
       ...visible
     } = entry;
@@ -239,143 +228,9 @@ function readManifest(botId: string): SkillManifest {
   return migrated;
 }
 
-function comparablePath(path: string): string {
-  const normalized = resolve(path).replace(/^\\\\\?\\/, "");
-  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
-}
-
-function nativeLinkPointsToSkill(link: string, target: string): boolean {
-  try {
-    if (!lstatSync(link).isSymbolicLink()) return false;
-    try {
-      return comparablePath(realpathSync(link)) === comparablePath(realpathSync(target));
-    } catch {
-      const rawTarget = readlinkSync(link);
-      const resolvedTarget = resolve(dirname(link), rawTarget.replace(/^\\\\\?\\/, ""));
-      return comparablePath(resolvedTarget) === comparablePath(target);
-    }
-  } catch {
-    return false;
-  }
-}
-
-function nativeLinkDirectlyTargetsOwnedSkill(
-  link: string,
-  root: string,
-  name: string,
-  revisionWasManaged: boolean,
-  targetBaseDirectory = dirname(link),
-): boolean {
-  try {
-    if (!lstatSync(link).isSymbolicLink()) return false;
-    const rawTarget = readlinkSync(link);
-    const resolvedTarget = resolve(targetBaseDirectory, rawTarget.replace(/^\\\\\?\\/, ""));
-    const insideSkills = relative(join(root, "skills"), resolvedTarget).replaceAll("\\", "/");
-    return insideSkills === name || (revisionWasManaged && /^\.revisions\/[a-f0-9]{64}$/.test(insideSkills));
-  } catch {
-    return false;
-  }
-}
-
-type NativeLinkRemoval = "removed" | "preserved" | "retry";
-
-/** renameSync is the identity boundary: a workspace process can replace the name, not which entry was moved. */
-function removeOwnedNativeLink(
-  botId: string,
-  link: string,
-  root: string,
-  name: string,
-  revisionWasManaged: boolean,
-  beforeRemove?: (link: string) => void,
-): NativeLinkRemoval {
-  const quarantineDir = join(skillStateDir(botId), "link-removal");
-  try {
-    mkdirSync(quarantineDir, { recursive: true, mode: 0o700 });
-  } catch {
-    return "retry";
-  }
-  const quarantined = join(quarantineDir, randomUUID());
-  beforeRemove?.(link);
-  try {
-    renameSync(link, quarantined);
-  } catch {
-    return nativeLinkDirectlyTargetsOwnedSkill(link, root, name, revisionWasManaged)
-      ? "retry"
-      : "preserved";
-  }
-
-  if (nativeLinkDirectlyTargetsOwnedSkill(
-    quarantined,
-    root,
-    name,
-    revisionWasManaged,
-    dirname(link),
-  )) {
-    try {
-      unlinkSync(quarantined);
-      return "removed";
-    } catch {
-      try {
-        if (!entryExistsWithoutFollowing(link)) renameSync(quarantined, link);
-      } catch {}
-      return "retry";
-    }
-  }
-
-  try {
-    if (!entryExistsWithoutFollowing(link)) renameSync(quarantined, link);
-  } catch {}
-  return "preserved";
-}
-
 function writeManifest(botId: string, manifest: SkillManifest): void {
   mkdirSync(skillStateDir(botId), { recursive: true, mode: 0o700 });
   writeFileAtomic(manifestPath(botId), `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 });
-}
-
-const NATIVE_SKILL_DIRS = [".claude/skills", ".agents/skills", ".grok/skills"];
-
-/** Compares link text, never real paths: an unsafe skills/ root is not followed, and a user-replaced link stays. */
-function removeNativeLinksForUnsafeSkillsRoot(
-  botId: string,
-  root: string,
-  linkRoot: string,
-  threadId: string | undefined,
-  previouslyManaged: string[],
-  beforeRemove?: (link: string) => void,
-): void {
-  const retry = new Set<string>();
-  for (const dir of NATIVE_SKILL_DIRS) {
-    const linkDir = nativeLinkDirectory(linkRoot, dir, false);
-    if (!linkDir) {
-      for (const name of previouslyManaged) retry.add(name);
-      continue;
-    }
-    let existing: string[];
-    try {
-      existing = readdirSync(linkDir).filter(isSkillName);
-    } catch {
-      for (const name of previouslyManaged) retry.add(name);
-      continue;
-    }
-    for (const name of new Set([...existing, ...previouslyManaged])) {
-      const link = join(linkDir, name);
-      if (!nativeLinkDirectlyTargetsOwnedSkill(link, root, name, previouslyManaged.includes(name))) continue;
-      const result = removeOwnedNativeLink(
-        botId,
-        link,
-        root,
-        name,
-        previouslyManaged.includes(name),
-        beforeRemove,
-      );
-      if (result === "retry") retry.add(name);
-    }
-  }
-  try {
-    writeManagedLinks(botId, [...retry], threadId);
-  } catch {
-  }
 }
 
 /** Links, not copies; junctions on Windows, where directory symlinks need privileges. */
@@ -384,67 +239,12 @@ export function syncSkillLinks(
   options: { beforeRemove?: (link: string) => void; task?: { threadId: string; folder: string } } = {},
 ): void {
   const root = workspaceDir(botId);
-  const linkRoot = options.task?.folder ?? root, threadId = options.task?.threadId;
-  const previouslyManaged = readManagedLinks(botId, threadId);
-  // The bot can replace its skills root: never follow it, but still revoke existing app links.
-  if (directoryEntryState(skillsDir(botId)) === "unsafe") {
-    removeNativeLinksForUnsafeSkillsRoot(botId, root, linkRoot, threadId, previouslyManaged, options.beforeRemove);
-    return;
-  }
-  const manifest = readManifest(botId);
-  const enabled = Object.entries(manifest).filter(
-    ([name, entry]) => entry.enabled && skillContentMatches(botId, name, entry),
-  );
-  const desired = new Map(enabled.map(([name, entry]) => [name, skillTarget(root, name, entry)]));
-  const managed = new Set<string>();
-  for (const dir of NATIVE_SKILL_DIRS) {
-    const linkDir = nativeLinkDirectory(linkRoot, dir, enabled.length > 0);
-    if (!linkDir) continue;
-    let existing: string[] = [];
-    try {
-      existing = readdirSync(linkDir).filter(isSkillName);
-    } catch {
-    }
-    for (const name of new Set([...existing, ...previouslyManaged])) {
-      const link = join(linkDir, name);
-      const target = desired.get(name);
-      if (target && nativeLinkPointsToSkill(link, target)) {
-        managed.add(name);
-      } else if (nativeLinkDirectlyTargetsOwnedSkill(link, root, name, previouslyManaged.includes(name))) {
-        const result = removeOwnedNativeLink(
-          botId,
-          link,
-          root,
-          name,
-          previouslyManaged.includes(name),
-          options.beforeRemove,
-        );
-        if (result === "retry") managed.add(name);
-      }
-    }
-    if (!enabled.length) continue;
-    for (const [name, entry] of enabled) {
-      const link = join(linkDir, name);
-      const target = skillTarget(root, name, entry);
-      if (nativeLinkPointsToSkill(link, target)) {
-        managed.add(name);
-        continue;
-      }
-      try {
-        symlinkSync(
-          target,
-          link,
-          process.platform === "win32" ? "junction" : "dir",
-        );
-        managed.add(name);
-      } catch {
-      }
-    }
-  }
-  try {
-    writeManagedLinks(botId, [...managed], threadId);
-  } catch {
-  }
+  syncNativeLinks(botId, root, options, () => {
+    const enabled = Object.entries(readManifest(botId)).filter(
+      ([name, entry]) => entry.enabled && skillContentMatches(botId, name, entry),
+    );
+    return new Map(enabled.map(([name, entry]) => [name, skillTarget(root, name, entry)]));
+  });
 }
 
 /** Where syncSkillLinks links each of this bot's enabled skills. */
@@ -453,6 +253,8 @@ export function ownSkillLinks(botId: string): Map<string, string> {
 }
 
 export interface SkillListing {
+  archivedAt?: number;
+  reactivatedAt?: number;
   name: string;
   description: string;
   enabled: boolean;
@@ -485,7 +287,7 @@ function skillContentMatches(botId: string, name: string, entry: SkillManifestEn
 }
 
 function skillListing(botId: string, name: string, entry: SkillManifestEntry): SkillListing {
-  const { appliedStageId, storageRevision: _storageRevision, package: _package, ...visible } = entry;
+  const { matching: _matching, history: _history, changeGist: _changeGist, restoredFrom: _restoredFrom, appliedStageId, storageRevision: _storageRevision, package: _package, ...visible } = entry;
   const intact = skillContentMatches(botId, name, entry);
   return {
     name,
@@ -496,6 +298,40 @@ function skillListing(botId: string, name: string, entry: SkillManifestEntry): S
       ? visible.warnings
       : [...visible.warnings, "stored skill files changed after review — enablement is blocked"],
   };
+}
+
+export function skillHealthContext(botId: string) {
+  const manifest = readManifest(botId);
+  return (name: string) => {
+    const entry = manifest[name];
+    const id = entry?.history?.[0];
+    const archive = id && !entry.restoredFrom ? archivedVersion(botId, id) : null;
+    const previous = archive?.source === AUTOMATIC_REVIEW_SOURCE && archive.files[0] ? {
+      name, revision: archive.revision, importedAt: archive.importedAt,
+      sha256: createHash("sha256").update(archive.files[0].content).digest("hex"),
+    } : undefined;
+    return { stage: entry?.appliedStageId, previous };
+  };
+}
+
+export function privateMatching(botId: string) {
+  return new Map(Object.entries(readManifest(botId)).map(([name, entry]) =>
+    [name, { matching: entry.matching ?? "auto", matchRevision: versionId(entry) }] as const));
+}
+
+export function setPrivateMatching(botId: string, name: string, revision: string, matching: import("../shared/skill-insights.ts").MatchPreference) {
+  const manifest = readManifest(botId);
+  const entry = manifest[name];
+  if (!isSkillName(name) || !entry || versionId(entry) !== revision) return false;
+  if (matching === "auto") delete entry.matching;
+  else entry.matching = matching;
+  writeManifest(botId, manifest);
+  return true;
+}
+
+export function reviewRevisions(botId: string): Map<string, string> {
+  return new Map(Object.entries(readManifest(botId)).filter(([, entry]) => entry.appliedStageId && entry.enabled)
+    .map(([name, entry]) => [name, versionId(entry)]));
 }
 
 export function listSkills(botId: string): SkillListing[] {
@@ -566,7 +402,7 @@ export function skillPackageStamps(botId: string): Array<{ name: string; enabled
     : []);
 }
 
-export function setSkillEnabled(botId: string, name: string, enabled: boolean): SkillListing | { error: string } {
+export function setSkillEnabled(botId: string, name: string, enabled: boolean, archive = false): SkillListing | { error: string } {
   if (!isSkillName(name)) return { error: "invalid skill name" };
   const manifest = readManifest(botId);
   const entry = manifest[name];
@@ -575,6 +411,11 @@ export function setSkillEnabled(botId: string, name: string, enabled: boolean): 
     return { error: "stored skill files changed after review — remove and import or learn it again" };
   }
   entry.enabled = enabled;
+  if (enabled && entry.archivedAt) {
+    entry.reactivatedAt = Date.now();
+    delete entry.archivedAt;
+  }
+  else if (archive) entry.archivedAt = Date.now();
   writeManifest(botId, manifest);
   syncSkillLinks(botId);
   return skillListing(botId, name, entry);
@@ -643,6 +484,8 @@ export function removeSkill(botId: string, name: string): { removed: true } | { 
   }
   const target = entry.storageRevision ? null : join(root, name);
   const targetState = target ? directoryEntryState(target) : "missing";
+  saveFeedback(botId, name, "", null);
+  removeTrials(botId, name);
   delete manifest[name];
   writeManifest(botId, manifest);
   // While the target still exists, so ownership can be proven without deleting a user-replaced path.
@@ -652,6 +495,7 @@ export function removeSkill(botId: string, name: string): { removed: true } | { 
   } else if (target && targetState === "directory") {
     rmSync(target, { recursive: true, force: true });
   }
+  discardArchives(botId, entry.history ?? []);
   removeReviewedRevisionsNamed(botId, name);
   return { removed: true };
 }
@@ -659,6 +503,8 @@ export function removeSkill(botId: string, name: string): { removed: true } | { 
 export type StagedSkillAction = "create" | "update";
 
 export interface StagedSkillWrite {
+  repair?: import("../shared/skill-request.ts").SkillRequestCardData["repair"];
+  conflicts?: import("../shared/skill-insights.ts").SkillConflict[];
   id: string;
   action: StagedSkillAction;
   name: string;
@@ -680,6 +526,7 @@ interface StagedStore {
 }
 
 const stagedSkillWriteSchema = z.object({
+  conflicts: z.array(z.object({ name: z.string().refine(isSkillName), kind: z.enum(["duplicate", "overlap"]) })).optional(),
   id: z.string(),
   action: z.enum(["create", "update"]),
   name: z.string().refine(isSkillName),
@@ -832,7 +679,7 @@ function installPreparedSkill(
   botId: string,
   source: string,
   prepared: PreparedSkillFiles,
-  options: { enabled: boolean; appliedStageId?: string; package?: SkillPackageStamp; github?: GitHubSkillOrigin },
+  options: { enabled: boolean; changeGist?: string; appliedStageId?: string; package?: SkillPackageStamp; github?: GitHubSkillOrigin },
 ): SkillListing | { error: string } {
   const name = prepared.parsed.name;
   const manifest = readManifest(botId);
@@ -865,6 +712,7 @@ function installPreparedSkill(
     warnings: prepared.warnings,
     skippedFiles: prepared.skippedFiles,
     ...(referencesSha256 ? { referencesSha256 } : {}),
+    changeGist: options.changeGist,
     appliedStageId: options.appliedStageId,
     ...(options.package ? { package: options.package } : {}),
     ...(options.github ? { github: options.github } : {}),
@@ -903,11 +751,80 @@ function installPreparedSkill(
   return skillListing(botId, name, entry);
 }
 
+function currentVersion(botId: string, name: string, entry: SkillManifestEntry): LearnedSkillVersion | null {
+  if (!entry.appliedStageId || !entry.source.startsWith(LEARN_SOURCE_PREFIX) || !installedLearnedSkillMatches(botId, name, entry)) return null;
+  const text = readSkillFile(botId, name);
+  const references = readSkillReferences(botId, name);
+  if (!text || !references || createHash("sha256").update(text).digest("hex") !== entry.sha256 ||
+      skillReferencesSha256(references) !== entry.referencesSha256) return null;
+  return { revision: versionId(entry), rating: ratingsForBot(botId)(name, versionId(entry)), importedAt: entry.importedAt, gist: entry.changeGist ?? entry.description,
+    restoredFrom: entry.restoredFrom, files: [{ path: "SKILL.md", content: text }, ...references] };
+}
+
+export function learningEvents(botId: string): LearningEvent[] {
+  const daily = dailyUsageForBot(botId);
+  const rating = ratingsForBot(botId);
+  const events: LearningEvent[] = [];
+  for (const [name, entry] of Object.entries(readManifest(botId))) {
+    if (!entry.appliedStageId || entry.source !== AUTOMATIC_REVIEW_SOURCE) continue;
+    const ids = entry.history ?? [];
+    const action = (index: number, restored?: string) => restored ? "restored" :
+      index < ids.length ? "updated" : ids.length < HISTORY_LIMIT ? "created" : "saved";
+    const revision = versionId(entry);
+    events.push({ name, revision, importedAt: entry.importedAt, action: action(0, entry.restoredFrom),
+      gist: entry.changeGist ?? entry.description, rating: rating(name, revision), daily: daily({ ...entry, name }) });
+    ids.forEach((id, i) => {
+      const archive = archivedVersion(botId, id);
+      if (!archive || archive.source !== AUTOMATIC_REVIEW_SOURCE) return;
+      const { revision, importedAt, gist, rating, restoredFrom, files } = archive;
+      const sha256 = createHash("sha256").update(files[0]!.content).digest("hex");
+      events.push({ name, revision, importedAt, gist, rating, action: action(i + 1, restoredFrom), daily: daily({ name, importedAt, sha256 }) });
+    });
+  }
+  return events.sort((a, b) => b.importedAt.localeCompare(a.importedAt));
+}
+
+export function learnedSkillHistory(botId: string, name: string): LearnedSkillHistory | null {
+  if (!isSkillName(name)) return null;
+  const entry = readManifest(botId)[name];
+  const current = entry && currentVersion(botId, name, entry);
+  if (!current) return null;
+  const usage = usageForBot(botId);
+  const decorate = (version: LearnedSkillVersion) => ({ ...version, usage: usage({
+    name, importedAt: version.importedAt, sha256: createHash("sha256").update(version.files[0]!.content).digest("hex"),
+  }) });
+  const previous = (entry.history ?? []).flatMap(id => {
+    const archive = archivedVersion(botId, id);
+    if (!archive) return [];
+    const { source: _source, ...version } = archive;
+    return [decorate(version)];
+  });
+  return { current: decorate(current), previous };
+}
+
+export function restoreLearnedSkill(botId: string, name: string, expected: string, target: string) {
+  const entry = isSkillName(name) ? readManifest(botId)[name] : undefined;
+  if (!entry?.appliedStageId || versionId(entry) !== expected || !entry.source.startsWith(LEARN_SOURCE_PREFIX) ||
+      listStagedSkillWrites(botId).some(write => write.name === name)) return { error: "Skill changed or has a pending proposal" };
+  for (const id of entry.history ?? []) {
+    const version = archivedVersion(botId, id);
+    if (!version || version.revision !== target) continue;
+    const prepared = preparedLearnedSkill(version.files);
+    if ("error" in prepared || prepared.parsed.name !== name || !version.source.startsWith(LEARN_SOURCE_PREFIX) ||
+        version.files.some(file => redactSecretsInText(file.content) !== file.content)) return { error: "Cannot verify the archived skill" };
+    return updatePreparedSkill(botId, version.source, prepared, {
+      appliedStageId: randomUUID(), baseSha256: entry.sha256, baseAppliedStageId: entry.appliedStageId,
+      changeGist: version.gist, restoredFrom: version.importedAt,
+    });
+  }
+  return { error: "Version unavailable" };
+}
+
 function updatePreparedSkill(
   botId: string,
   source: string,
   prepared: PreparedSkillFiles,
-  options: { appliedStageId: string; baseSha256: string; baseAppliedStageId: string },
+  options: { appliedStageId: string; baseSha256: string; baseAppliedStageId: string; changeGist: string; restoredFrom?: string },
 ): SkillListing | { error: string } {
   const name = prepared.parsed.name;
   const manifest = readManifest(botId);
@@ -950,14 +867,20 @@ function updatePreparedSkill(
     ) {
       return { error: "the installed skill changed after this update was proposed — review a fresh update" };
     }
+    const previous = currentVersion(botId, name, latest);
+    if (!previous) return { error: "The installed skill changed before it could be archived." };
+    const history = archiveVersion(botId, { ...previous, source: latest.source }, latest.history);
     const { referencesSha256: _previousReferences, ...unchanged } = latest;
     const entry: SkillManifestEntry = {
       ...unchanged,
+      history,
+      changeGist: options.changeGist,
+      restoredFrom: options.restoredFrom,
       ...(referencesSha256 ? { referencesSha256 } : {}),
       description: prepared.parsed.description,
       source,
       sha256,
-      importedAt: new Date().toISOString(),
+      importedAt: new Date(Math.max(Date.now(), (Date.parse(latest.importedAt) || 0) + 1)).toISOString(),
       license: prepared.parsed.license,
       compatibility: prepared.parsed.compatibility,
       warnings: prepared.warnings,
@@ -967,6 +890,12 @@ function updatePreparedSkill(
     };
     latestManifest[name] = entry;
     writeManifest(botId, latestManifest);
+    try {
+      saveFeedback(botId, name, "", null);
+    } catch {
+      console.warn("Could not remove stale skill feedback");
+    }
+    if (history !== latest.history) discardArchives(botId, latest.history?.slice(HISTORY_LIMIT - 1) ?? []);
     syncSkillLinks(botId);
     retireReviewedSkillStorage(botId, name, latest);
     return skillListing(botId, name, entry);
@@ -986,6 +915,8 @@ export function stageSkillWrite(
     files: Array<{ path: string; content: string }>;
     gist?: string;
     source?: string;
+    checkConflicts?: boolean;
+    replaceDraft?: StagedSkillWrite;
     /** False replaces the whole reference set; by default an update keeps references it does not mention. */
     keepReferences?: boolean;
   },
@@ -1060,6 +991,14 @@ export function stageSkillWrite(
   for (const [id, staged] of Object.entries(store.writes)) {
     if (manifest[staged.name]?.appliedStageId === id) delete store.writes[id];
   }
+  if (input.replaceDraft) {
+    const draft = store.writes[input.replaceDraft.id];
+    if (!draft || draft.action !== "update" || input.action !== "update" || draft.name !== targetName ||
+        draft.source !== input.source || draft.baseAppliedStageId !== existing?.appliedStageId ||
+        draft.baseSha256 !== existing?.sha256 || draft.sha256 !== input.replaceDraft.sha256 ||
+        draft.referencesSha256 !== input.replaceDraft.referencesSha256) return { error: "Draft changed" };
+    delete store.writes[draft.id];
+  }
   const open = Object.values(store.writes);
   if (open.length >= MAX_STAGED_SKILLS) {
     return { error: `confirm or reject an existing staged skill first (max ${MAX_STAGED_SKILLS})` };
@@ -1077,7 +1016,15 @@ export function stageSkillWrite(
   if (input.action === "update" && sha256 === existing!.sha256 && referencesSha256 === existing!.referencesSha256) {
     return { error: `skill "${parsed.name}" already matches the proposed SKILL.md` };
   }
+  const conflicts = input.checkConflicts ? skillConflicts([
+    ...Object.entries(manifest).map(([name, entry]) => ({ name, description: entry.description })),
+    ...open.flatMap(write => {
+      const other = parseSkillMd(write.files.find(file => file.path === "SKILL.md")?.content ?? "");
+      return "error" in other ? [] : [other];
+    }),
+  ])(parsed) : [];
   const entry: StagedSkillWrite = {
+    ...(conflicts.length ? { conflicts } : {}),
     id: randomUUID(),
     action: input.action,
     name: parsed.name,
@@ -1127,6 +1074,7 @@ export function rejectStagedSkillWrite(
       } catch {}
     }
   }
+  if (!alreadyApplied && staged?.action === "create" && !readManifest(botId)[staged.name]) removeTrials(botId, staged.name);
   delete store.writes[id];
   writeStaged(botId, store);
   return alreadyApplied ? { applied: true } : { rejected: true };
@@ -1178,10 +1126,12 @@ export function applyStagedSkillWrite(
   const installed = staged.action === "create"
     ? installPreparedSkill(botId, staged.source, prepared, {
         enabled: true,
+        changeGist: staged.gist,
         appliedStageId: id,
       })
     : updatePreparedSkill(botId, staged.source, prepared, {
         appliedStageId: id,
+        changeGist: staged.gist,
         baseSha256: staged.baseSha256!,
         baseAppliedStageId: staged.baseAppliedStageId!,
       });
@@ -1252,15 +1202,24 @@ export function undoSkillWrite(
   return { undone: true };
 }
 
-export function skillsSystemPrompt(botId: string, assignedLibrary?: readonly string[], startedAt?: number): string {
+export function skillsSystemPrompt(botId: string, assignedLibrary?: readonly string[], startedAt?: number, indexed?: IndexedSkill[], skipSkill?: string): string {
   syncSkillLinks(botId);
-  const enabled = resolveBotSkills(botId, assignedLibrary).filter((skill) => skill.enabled);
+  const root = workspaceDir(botId);
+  const manifest = readManifest(botId);
+  const enabled = resolveBotSkills(botId, assignedLibrary).filter(skill => {
+    if (!skill.enabled) return false;
+    const entry = manifest[skill.name];
+    if (skill.name !== skipSkill && entry?.matching !== "manual") return true;
+    if (entry && indexed) indexed.push({
+      name: skill.name, description: entry.description, sha256: entry.sha256, importedAt: entry.importedAt,
+      pathId: pathId(join(skillTarget(root, skill.name, entry), "SKILL.md")), matching: "manual",
+    });
+    return false;
+  });
   if (!enabled.length) {
     loggedIndexOmissions.delete(botId);
     return "";
   }
-  const root = workspaceDir(botId);
-  const manifest = readManifest(botId);
   const describe = libraryDescriptionsAt(startedAt);
   const lines: string[] = [];
   const intro = "\n\nImported skills:\n";
@@ -1277,6 +1236,7 @@ export function skillsSystemPrompt(botId: string, assignedLibrary?: readonly str
     const file = entry ? join(skillTarget(root, skill.name, entry), "SKILL.md") : librarySkillFilePath(skill.name);
     const line = `- ${skill.name}: ${entry ? skill.description : describe(skill.name, skill.description)} Read ${JSON.stringify(file)}.`;
     if (Buffer.byteLength(block([...lines, line], enabled.length - lines.length - 1), "utf8") > INDEX_MAX_BYTES) break;
+    if (entry && indexed) indexed.push({ ...(entry.matching ? { matching: entry.matching } : {}), name: skill.name, description: skill.description, pathId: pathId(file), importedAt: skill.importedAt, sha256: skill.sha256 });
     lines.push(line);
   }
   const omitted = enabled.slice(lines.length);
@@ -1297,9 +1257,13 @@ export function enabledSkillFile(botId: string, name: string, assignedLibrary?: 
 }
 
 /** SKILL.md of each named skill that is on for the bot. */
-export function enabledSkillFiles(botId: string, names: readonly string[], assignedLibrary?: readonly string[]): Map<string, string> {
+export function enabledSkillFiles(botId: string, names: readonly string[], assignedLibrary?: readonly string[], invoked?: import("./skill-usage.ts").InvokedSkill[]): Map<string, string> {
   if (!names.length) return new Map();
   const on = new Set(resolveBotSkills(botId, assignedLibrary).filter((skill) => skill.enabled).map((skill) => skill.name)), manifest = readManifest(botId);
+  if (invoked) for (const name of names) {
+    const entry = manifest[name];
+    if (entry && on.has(name)) invoked.push({ name, importedAt: entry.importedAt, sha256: entry.sha256 });
+  }
   return new Map(names.filter((name) => on.has(name)).map((name) => [name, manifest[name] ? join(skillTarget(workspaceDir(botId), name, manifest[name]), "SKILL.md") : librarySkillFilePath(name)] as const));
 }
 
@@ -1373,6 +1337,7 @@ export function removeManifestEntry(botId: string, name: string, expectSha256: s
   if (entry.sha256 !== expectSha256) {
     return { error: `skill "${name}" changed since it was read — leaving it in place` };
   }
+  removeTrials(botId, name);
   delete manifest[name];
   writeManifest(botId, manifest);
   syncSkillLinks(botId);

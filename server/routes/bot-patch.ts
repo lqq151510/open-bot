@@ -15,7 +15,7 @@ import type { BrowserRuntime } from "../browser-runtime.ts";
 import type { CacheKeepWarm } from "../cache-keepwarm.ts";
 import { cloudBackendChangeError, vpsBotAliasChangeError, vpsLeftBehindNotice, VPS_BOT_ALIAS_CHANGE_ERROR, VPS_BOT_ALIAS_LIFECYCLE_ERROR, VPS_BOT_ALIAS_RESOURCES_ERROR } from "../cloud-backend.ts";
 import * as composio from "../composio.ts";
-import { isValidSshAlias, type AppConfig } from "../config.ts";
+import { MAX_SKILL_REVIEW_STEPS, MIN_SKILL_REVIEW_STEPS, isValidSshAlias, type AppConfig } from "../config.ts";
 import type { ModelSelection } from "../contracts.ts";
 import type { createApprovalModeSupport } from "../harness-capabilities.ts";
 import type { ProviderRegistry } from "../harness/registry.ts";
@@ -45,6 +45,7 @@ export interface BotPatchRouteDeps {
   sessions: Pick<SessionRegistry, "isLive">;
   browserRuntime: Pick<BrowserRuntime, "heldBy">;
   browserLive: Pick<BrowserLive, "closeForBot">;
+  skillReview: { dropBot(botId: string): void };
   memoryUpkeep: Pick<MemoryUpkeep, "dropBot">;
   cacheKeepWarm: Pick<CacheKeepWarm, "refresh">;
   hostedModels: ReturnType<typeof hostedModelPolicy>;
@@ -286,6 +287,17 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
       if (body.xResearch !== undefined) {
         if (typeof body.xResearch !== "boolean") return json(res, 400, { error: "xResearch must be true or false" });
         patch.xResearch = body.xResearch;
+      }
+      if (body.skillLearning !== undefined) {
+        if (deps.team || pairedDevice || (auth.kind === "session" && !auth.scopes.includes("admin"))) {
+          return json(res, 403, { error: "Only the personal account owner can change skill learning" });
+        }
+        const learning = z.object({
+          mode: z.enum(["inherit", "off", "confirm"]),
+          steps: z.number().int().min(MIN_SKILL_REVIEW_STEPS).max(MAX_SKILL_REVIEW_STEPS).optional(),
+        }).strict().safeParse(body.skillLearning);
+        if (!learning.success) return json(res, 400, { error: "Invalid skill learning mode or step count" });
+        patch.skillLearning = learning.data;
       }
       if (body.memoryEnabled !== undefined) {
         if (typeof body.memoryEnabled !== "boolean") return json(res, 400, { error: "memoryEnabled must be true or false" });
@@ -728,6 +740,7 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
       }
       if (!bot) return json(res, 404, { error: "no such bot" });
       if (body.applyToAllThreads === true && requestedApprovalMode !== "custom") store.setAllThreadApprovalMode(bot.id, requestedApprovalMode);
+      if (patch.skillLearning && bot.skillLearning?.mode === "off") deps.skillReview.dropBot(bot.id);
       if (body.memoryUpkeep === false || body.memoryEnabled === false) memoryUpkeep.dropBot(bot.id);
       if (body.cacheKeepWarm !== undefined) cacheKeepWarm.refresh();
       if (computerSpecified && requestedComputer !== undefined) store.clearAutoSurfacePins(m[1], requestedComputer);

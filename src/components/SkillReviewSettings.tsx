@@ -17,6 +17,8 @@ export function SkillReviewSettings() {
   const { state, dispatch } = useStore();
   const authoring = skillAuthoringEnabled(state.config);
   const enabled = skillReviewEnabled(state.config);
+  const personal = !state.config?.team;
+  const confirm = state.config?.features?.skillReviewConfirm === true;
   const confirmedSteps = skillReviewSteps(state.config);
   const unavailable = skillReviewUnavailableEngines(state.bots, state.instances);
   const [value, setValue] = useState(String(confirmedSteps));
@@ -29,7 +31,7 @@ export function SkillReviewSettings() {
     if (!dirty) setValue(String(confirmedSteps));
   }, [confirmedSteps, dirty]);
 
-  const save = async (features: { skillReview?: boolean; skillReviewSteps?: number }) => {
+  const save = async (features: { skillReview?: boolean; skillReviewConfirm?: boolean; skillReviewSteps?: number }) => {
     if (inFlight.current) return false;
     inFlight.current = true;
     setSaving(true);
@@ -66,17 +68,24 @@ export function SkillReviewSettings() {
         <div className="min-w-0">
           <div className="text-[14px] font-medium text-ink">{t("settings.experimental.skillReview")}</div>
           <div className="mt-0.5 text-[12px] leading-relaxed text-ink-secondary">
-            {t(authoring ? "settings.experimental.skillReviewDetail" : "settings.experimental.skillReviewNeedsAuthoring")}
+            {t(authoring && personal && confirm ? "settings.experimental.skillReviewConfirmDetail" : authoring ? "settings.experimental.skillReviewDetail" : "settings.experimental.skillReviewNeedsAuthoring")}
           </div>
         </div>
         <Switch
           checked={enabled}
           aria-label={t("settings.experimental.skillReviewAria")}
           disabled={saving || !authoring}
-          onClick={() => void save({ skillReview: !enabled })}
+          onClick={() => void save({ skillReview: !enabled, ...(personal && !enabled ? { skillReviewConfirm: true } : {}) })}
           className="disabled:cursor-not-allowed disabled:opacity-50"
         />
       </div>
+      {personal && enabled && (
+        <div className="mt-3 flex items-center justify-between gap-4">
+          <span className="text-[13px] text-ink">{t("settings.experimental.skillReviewConfirm")}</span>
+          <Switch checked={confirm} disabled={saving} aria-label={t("settings.experimental.skillReviewConfirm")}
+            onClick={() => void save({ skillReviewConfirm: !confirm })} />
+        </div>
+      )}
       <SkillReviewEngineNote engines={unavailable} />
       {enabled ? (
         <div className="mt-3 flex items-center gap-3">

@@ -1,3 +1,4 @@
+import { BotLearning } from "./BotLearning";
 import { AppWindow, Brain, FileText, Folder, Globe, Image, Zap } from "lucide-react";
 import { useMemo, useState, type ReactNode } from "react";
 
@@ -162,6 +163,7 @@ export function LibraryTab({ bot, onOpen }: { bot: Bot; onOpen: (page: SimplePag
         </section>
       ))}
       {selectedCount > 0 && <p className="mt-3 text-center text-[12px] text-ink-tertiary">{t("botPanel.library.scope")}</p>}
+      <BotLearning key={bot.id} bot={bot} listing={skills} onManage={() => onOpen("skills")} />
       {keeps}
     </div>
   );

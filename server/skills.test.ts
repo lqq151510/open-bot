@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -23,6 +24,7 @@ import {
   applySkillWriteWithReceipt,
   installSkill,
   INDEX_MAX_BYTES,
+  learnedSkillHistory, restoreLearnedSkill,
   listSkills,
   listStagedSkillWrites,
   parseSkillMd,
@@ -1452,6 +1454,50 @@ describe("learned skill references", () => {
       targetName: "file-expense",
       files: [{ path: "SKILL.md", content: SKILL("file-expense", "Changed.") }],
     })).toMatchObject({ error: expect.stringContaining("changed after review") });
+  });
+
+  it("leaves an outstanding proposal and current skill alone when asked to roll back", () => {
+    learn("create", []);
+    learn("update", [], "Second version.");
+    const { current, previous } = learnedSkillHistory(bot, "file-expense")!;
+    const proposal = stageSkillWrite(bot, { action: "update", targetName: "file-expense",
+      files: [{ path: "SKILL.md", content: SKILL("file-expense", "Third version.") }] });
+    expect(restoreLearnedSkill(bot, "file-expense", current.revision, previous[0]!.revision)).toHaveProperty("error");
+    expect(listStagedSkillWrites(bot)).toEqual([proposal]);
+    expect(readSkillFile(bot, "file-expense")).toContain("Second version.");
+  });
+
+  it("bounds version retention and never restores altered snapshots", () => {
+    learn("create", []);
+    for (let i = 1; i <= 11; i++) learn("update", [], `Revision ${i}.`);
+    const history = learnedSkillHistory(bot, "file-expense")!;
+    expect(history.previous).toHaveLength(10);
+    const state = join(DATA_DIR, "skill-state", bot);
+    const archives = () => readdirSync(state).filter(name => name.startsWith("history-"));
+    expect(archives()).toHaveLength(10);
+    const file = join(state, archives()[0]!);
+    const { revision } = JSON.parse(readFileSync(file, "utf8"));
+    writeFileSync(file, "{}");
+    expect(restoreLearnedSkill(bot, "file-expense", history.current.revision, revision)).toHaveProperty("error");
+    expect(readSkillFile(bot, "file-expense")).toContain("Revision 11.");
+    expect(removeSkill(bot, "file-expense")).toEqual({ removed: true });
+    expect(archives()).toEqual([]);
+  });
+
+  it("restores the reviewed file set, preserves disabled state and rejects stale restores", () => {
+    learn("create", [ref("edge-cases")]);
+    const original = learnedSkillHistory(bot, "file-expense")!.current;
+    learn("update", [ref("examples")], "Added detail.");
+    setSkillEnabled(bot, "file-expense", false);
+    const next = learnedSkillHistory(bot, "file-expense")!.current;
+    expect(restoreLearnedSkill(bot, "file-expense", next.revision, original.revision)).toMatchObject({ enabled: false });
+    const restored = learnedSkillHistory(bot, "file-expense")!;
+    expect(restored.current.files).toEqual(original.files);
+    expect(restored.current.revision).not.toBe(original.revision);
+    expect(restored.previous[0]).toEqual(next);
+    expect(restoreLearnedSkill(bot, "file-expense", next.revision, original.revision)).toHaveProperty("error");
+    expect(restoreLearnedSkill(bot, "file-expense", restored.current.revision, next.revision)).toMatchObject({ enabled: false });
+    expect(learnedSkillHistory(bot, "file-expense")!.current.files).toEqual(next.files);
   });
 
   it("undo restores the exact earlier file set", () => {

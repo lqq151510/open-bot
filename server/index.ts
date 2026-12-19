@@ -15,6 +15,7 @@ import { createRoutineTeamChecks, teamCheckSource } from "./host/routine-team-ch
 import { createConnectorCardAuthorization } from "./connector-card-authorization.ts";
 import { createGmailDrafts } from "./host/gmail-drafts.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createSkillResolver } from "./host/skill-resolution.ts";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, realpathSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
@@ -42,6 +43,7 @@ import { queuedBehindPersonText, turnWaitedOnPerson, UnansweredApprovals } from 
 import { createPersonWaits } from "./host/person-waits.ts"; import { askToolName, createAskCards } from "./host/ask-cards.ts"; import { createQuestionRouting } from "./host/question-routing.ts"; import { workThreadFor } from "./host/work-thread.ts"; import { anyCardLive, closedByStop, resumableCards as cardsWaitedOn } from "./host/resumable-cards.ts"; import { createMcpChat } from "./host/mcp-chat.ts"; import { isCardOwnerLive, isMcpSignInCard } from "./host/mcp-sign-in-cards.ts";
 import { assertRequestTarget, guardedRequestPath, requestConflict, requestNeedsInput } from "./guarded-requests.ts";
 import { botAvatarUrlFromStoredPath } from "../shared/bot-avatar.ts";
+import { AUTOMATIC_REVIEW_SOURCE } from "../shared/learn-request.ts";
 import { BOT_PROFILE_LIMITS } from "../shared/bot-profile.ts";
 import { CLOUD_COMPUTER_BUSY_ERROR } from "../shared/computer-contention.ts";
 import { failedTurnTool } from "../shared/failed-turn.ts";
@@ -137,6 +139,13 @@ import { buildRecall, recallRooms, recallThreadIds, withRecalled } from "./recal
 import { hostTimeZone, takesTurnClock, turnClockLine, withTurnClock } from "./turn-clock.ts";
 import { createMemoryUpkeep, dreamConversations, upkeepEnabled } from "./memory-upkeep.ts";
 import { createCacheKeepWarm, type KeepWarmStatus, type KeepWarmTarget } from "./cache-keepwarm.ts";
+import { disableTeamSkillArchives } from "./skill-history.ts";
+import { parseSkillCommand } from "../shared/skill-command.ts";
+import { explainMatch, type IndexedSkill } from "./skill-match.ts";
+import { typedWords } from "./typed-sends.ts";
+import { feedbackForBot } from "./skill-feedback.ts";
+import { createSkillUsageTracker, usageForBot, type InvokedSkill } from "./skill-usage.ts";
+import { checkSkillUpdate } from "./skill-trial.ts";
 import { createSkillReview, turnToolSteps } from "./skill-review.ts";
 import { createSideJobs, helperSelection } from "./side-jobs.ts";
 import type { CaptureTurn, RoomLine } from "./memory-capture.ts";
@@ -379,9 +388,7 @@ import {
   readSectionContext, writeSectionContext,
 } from "./section-context.ts";
 import {
-  applyStagedSkillWrite,
   applySkillWriteWithReceipt,
-  getStagedSkillWrite,
   installOrgSkill,
   installSkill,
   parseSkillMd,
@@ -392,13 +399,14 @@ import {
   rejectStagedSkillWrite,
   setSkillEnabled,
   skillPackageStamps,
+  privateMatching,
+  reviewRevisions,
   stageSkillWrite,
   undoSkillWrite,
 } from "./skills.ts";
 import { fetchSkillFromSource } from "./skill-fetch.ts";
 import { ensureTaskWorkspaceWithSkills, harnessSkillLinks } from "./skill-task-links.ts"; import { changedWords, createLendingLifts, handedInSince } from "./host/lending-lifts.ts"; import { deviceWord } from "./lent-computers.ts";
 import { parseSkillManageReferences, previousSkillVersion, skillCardCopy, skillRequestReferences } from "./skill-request-card.ts";
-import { skillReferencesSha256 } from "./skill-storage.ts";
 import { createSkillsLibraryHost } from "./host/skills-library.ts";
 import { skillExport } from "./skill-export.ts";
 import { pickBotName } from "./names.ts";
@@ -717,6 +725,7 @@ const CLOUD_SECRETS = BOOT_CLOUD_SECRETS;
 const CLOUD_ENV: NodeJS.ProcessEnv = { ...process.env, ...CLOUD_SECRETS };
 const CLOUD_HOME = cloudHomeConfiguration(CLOUD_ENV);
 const CLOUD_TEAM = CLOUD_HOME?.team ?? null, CLOUD_PERSONAL = CLOUD_HOME !== null && CLOUD_TEAM === null, TEAM_LABEL = CLOUD_TEAM ? { label: CLOUD_TEAM.name } : {};
+if (CLOUD_TEAM) disableTeamSkillArchives();
 /** The language set on this server, else (on a Team Cloud) the team's default from the Admin. threadLanguage: the one a line in a conversation is written in, its one person's, else the place's (server/server-lines.ts). */
 const appLanguage = (): string | undefined => cfg.language ?? CLOUD_TEAM?.language; const personLanguages = createPersonLanguages({ dataDir: DATA_DIR, configured: appLanguage, privateTo: (threadId) => teamHost.privateTo(threadId) }); const threadLanguage = personLanguages.forThread; setConversationLanguage(threadLanguage);
 if (CLOUD_HOME) repairMovedWorkspacePaths(DATA_DIR);
@@ -2020,6 +2029,21 @@ const directRequestOwners = new Map<string, {
 
 const gmailDrafts = createGmailDrafts({ node: (id) => coordinator.node(id), ended: (status) => ENDED.has(status as HandoffView["status"]), owner: (threadId) => directRequestOwners.get(threadId) });
 type DirectTurnOutcome = HostTurnResult;
+const skillUsage = createSkillUsageTracker(undefined, (thread, turn, invocation) => {
+  if (!directChatOf(invocation.botId, thread) || cloudGuestDriven(thread)) return;
+  const reply = store.activePath(thread).findLast(m => m.turnId === turn && m.turnTerminal && m.role === "bot" && m.kind === "text");
+  if (!reply) return;
+  const uses = new Map<string, "command" | "read">();
+  for (const skill of invocation.skills) uses.set(skill.name, "command");
+  for (const skill of invocation.implicit ?? []) if (!uses.has(skill.name)) uses.set(skill.name, "read");
+  const suggestion = invocation.suggestion;
+  store.patchMessage(thread, reply.id, { skillUses: Array.from(uses, ([name, via]) => {
+    if (via === "read" && suggestion?.name === name) {
+      return { name, via, match: { nameHits: suggestion.nameHits, descriptionHits: suggestion.descriptionHits } };
+    }
+    return { name, via };
+  }) });
+});
 const directFollowupTurns = new ProviderTurnGenerationRegistry<DirectTurnOutcome>();
 const directFollowupSettlers = new Map<string, { threadId: string; settle?: () => void }>();
 const directCoordinationSettlers = new Map<string, { nodeId: string; settle: (outcome: DirectTurnOutcome) => void }>();
@@ -5089,6 +5113,7 @@ watchdog.start();
 
 bus.subscribe((event: RuntimeEvent) => {
   if (shouldIgnoreProviderEvent(event)) return;
+  if (!CLOUD_TEAM && (event.type === "item.started" || event.type === "item.completed")) skillUsage.observe(event);
   turnStops.note(event);
   if (event.type === "request.opened") watchdog.setWaitingOnHuman(event.threadId, true);
   else if (event.type === "request.resolved") watchdog.setWaitingOnHuman(event.threadId, false);
@@ -5354,40 +5379,76 @@ bus.subscribe((event: RuntimeEvent) => {
   }
 });
 
+const personalLearning = (botId: string) => CLOUD_TEAM ? undefined : store.bot(botId)?.skillLearning;
+const confirmSkillReview = (botId: string) => !CLOUD_TEAM && (personalLearning(botId)?.mode === "confirm" || cfg.features?.skillReviewConfirm === true);
 const skillReview = createSkillReview({
-  enabled: () => skillReviewEnabled(cfg),
-  threshold: () => skillReviewSteps(cfg),
+  confirm: confirmSkillReview,
+  enabled: (botId) => skillReviewEnabled(cfg) && personalLearning(botId)?.mode !== "off",
+  threshold: (botId) => personalLearning(botId)?.steps ?? skillReviewSteps(cfg),
   bot: (botId) => store.bot(botId) ?? undefined,
   engine: (botId) => sideJobs.text("skill-review", botId),
   busy: (botId) => workspaceMaintenance.active || botHasActiveTurn(botId),
   transcript: (botId, threadId) => {
     const owned = connectorThread(botId, threadId);
-    if (!owned || cloudGuestDriven(threadId)) return null;
+    if (!owned || cloudGuestDriven(threadId) || (confirmSkillReview(botId) && owned.group)) return null;
     return { messages: store.activePath(threadId), room: Boolean(owned.group) };
   },
-  skills: (botId) => skillsHost.reviewSkills(botId, listSkills(botId).map((skill) => ({
-    name: skill.name,
-    description: skill.description,
-    editable: skill.editable,
-    enabled: skill.enabled,
-    sha256: skill.sha256,
-    ...(skill.editable ? { body: readSkillFile(botId, skill.name) } : {}),
-  }))),
+  skills: (botId) => {
+    const usage = CLOUD_TEAM ? null : usageForBot(botId);
+    const revisions = reviewRevisions(botId);
+    const feedback = CLOUD_TEAM ? null : feedbackForBot(botId);
+    return skillsHost.reviewSkills(botId, listSkills(botId).map((skill) => ({
+      name: skill.name,
+      description: skill.description,
+      editable: skill.editable,
+      enabled: skill.enabled,
+      sha256: skill.sha256,
+      ...(skill.editable ? { body: readSkillFile(botId, skill.name), usage: usage?.(skill), revision: revisions.get(skill.name), feedback: feedback?.(skill.name, revisions.get(skill.name)) } : {}),
+    })));
+  },
   currentSha: (botId, name) => listSkills(botId).find((skill) => skill.name === name)?.sha256 ?? skillsHost.sharedSha(botId, name),
-  apply: (botId, threadId, change) => {
+  apply: async (botId, threadId, change, signal) => {
     const bot = store.bot(botId);
     if (!bot) return { ok: false, error: "unknown bot" };
+    if (change.baseRevision && reviewRevisions(botId).get(change.name) !== change.baseRevision) {
+      return { ok: false, error: "Skill changed since review" };
+    }
+    if (change.baseRevision && JSON.stringify(feedbackForBot(botId)(change.name, change.baseRevision)) !== JSON.stringify(change.feedback)) {
+      return { ok: false, error: "Feedback changed since review" };
+    }
+    const needsApproval = confirmSkillReview(botId) || Boolean(change.feedback && change.feedback.rating !== "helpful");
+    if (needsApproval && !directChatOf(botId, threadId)) return { ok: false, error: "Private approval required" };
     const direct = appliesDirectly(botId, threadId);
     if (!direct) return { ok: false, error: "this conversation cannot apply skill changes without review" };
+    if (needsApproval) {
+      if (skillsHost.editable(botId, change.name)) return { ok: false, error: "shared skill" };
+      if (listStagedSkillWrites(botId).some((item) => item.name === change.name)) return { ok: false, error: "already awaiting review" };
+    }
     if (change.action === "update" && skillsHost.editable(botId, change.name)) return skillsHost.applyReviewUpdate(bot, threadId, change, direct);
     const staged = stageSkillWrite(botId, {
       action: change.action,
       targetName: change.action === "update" ? change.name : undefined,
       files: [{ path: "SKILL.md", content: change.skillMd }],
       gist: change.gist || undefined,
-      source: learnSource("automatic review of this conversation"),
+      source: AUTOMATIC_REVIEW_SOURCE,
+      checkConflicts: !CLOUD_TEAM && directChatOf(botId, threadId),
     });
     if ("error" in staged) return { ok: false, error: staged.error };
+    const warning = await regressionWarning(botId, staged, signal);
+    if (signal.aborted || !store.bot(botId) || !connectorThread(botId, threadId) ||
+        !skillReviewEnabled(cfg) || personalLearning(botId)?.mode === "off" ||
+        (change.baseRevision && (reviewRevisions(botId).get(change.name) !== change.baseRevision ||
+          JSON.stringify(feedbackForBot(botId)(change.name, change.baseRevision)) !== JSON.stringify(change.feedback)))) {
+      rejectStagedSkillWrite(botId, staged.id);
+      return { ok: false, error: "Review cancelled or inputs changed" };
+    }
+    if (warning || needsApproval || staged.conflicts?.length || confirmSkillReview(botId) || !appliesDirectly(botId, threadId) || botHasActiveTurn(botId)) {
+      const warnings = (staged.conflicts ?? []).map(issue =>
+        (issue.kind === "duplicate" ? "Same description as " : "Similar trigger to ") + issue.name);
+      if (warning) warnings.push(warning);
+      requestSkillApproval(bot, threadId, { ...staged, warnings: [...staged.warnings, ...warnings] });
+      return { ok: true, pending: true };
+    }
     const applied = applyOwnStagedSkill(bot, threadId, staged, direct);
     return "error" in applied ? { ok: false, error: applied.error } : { ok: true };
   },
@@ -5404,7 +5465,7 @@ bus.subscribe((event: RuntimeEvent) => {
     const room = store.groupByThread(event.threadId);
     const bot = room ? (reply?.from ? store.bot(reply.from.botId) : undefined) : store.botByThread(event.threadId);
     if (!bot) return;
-    const counts = event.ok && Boolean(reply?.text?.trim()) && !isInternalTurn(event.threadId)
+    const counts = event.ok && !(room && confirmSkillReview(bot.id)) && Boolean(reply?.text?.trim()) && !isInternalTurn(event.threadId)
       && !isUnattended(bot.id, event.threadId) && !routines?.runForThread(event.threadId)
       && !(CLOUD_HOME && !cloudOwnerOnlyThread(event.threadId));
     if (counts) skillReview.noteTurn(bot.id, event.threadId, turnToolSteps(messages, event.turnId, bot.id, Boolean(room)));
@@ -6817,6 +6878,7 @@ bus.subscribe((event: RuntimeEvent) => {
       if (completedTurnId) {
         const terminal = store.markTerminalAssistantMessage(event.threadId, completedTurnId);
         if (terminal) store.patchMessage(event.threadId, terminal.id, { turnSucceeded: event.ok });
+        if (!CLOUD_TEAM) skillUsage.complete(event.threadId, completedTurnId, event.ok);
         if (bot && event.ok) store.suggestTaskLink(bot.id, event.threadId, store.activePath(event.threadId)
           .filter((message) => message.role === "bot" && message.kind === "text" && message.turnId === completedTurnId)
           .map((message) => message.text ?? "").join("\n"));
@@ -7647,6 +7709,7 @@ async function beginTurn(
     commsDepth?: number;
     userMessage?: Message;
     editedMessageId?: string;
+    skipSkill?: string;
     approvalPerson?: string | null;
     sender?: ResolvedSender;
     trigger?: UsageTrigger;
@@ -7794,6 +7857,15 @@ async function beginTurn(
 
   let userMessage = opts?.userMessage;
   if (opts?.editedMessageId) {
+    if (opts.skipSkill) {
+      const path = store.activePath(threadId);
+      const source = path.findLast(m => m.role === "user" && m.kind === "text");
+      const answer = path.findLast(m => m.role === "bot" && m.kind === "text");
+      if (CLOUD_TEAM || source?.id !== opts.editedMessageId || source.text?.trim() !== text.trim() ||
+          !answer?.skillUses?.some(use => use.name === opts.skipSkill) || path.indexOf(answer) <= path.indexOf(source)) {
+        throw Object.assign(new Error("Skill retry no longer matches this reply"), { status: 409 });
+      }
+    }
     const edited = store.branchMessage(threadId, opts.editedMessageId, text, opts.sendId, opts.sender, opts.dataContext);
     if (!edited) throw Object.assign(new Error("only a user text message can be edited"), { status: 400 });
     store.patchTask(bot.id, threadId, { rewound: true });
@@ -7979,9 +8051,15 @@ async function beginTurn(
         createHash("sha256").update(JSON.stringify([...persistentConfig, soul])).digest("hex").slice(0, 16);
       const plannedConfig = sessionConfig(bot.soul);
       const skillAuthoring = skillAuthoringEnabled(cfg) && agentsMounted;
+      const typedSkillRequest = personLine && !CLOUD_TEAM ? typedWords(threadId, [userMessage]) : "";
+      const invoked: InvokedSkill[] | undefined = personLine && !CLOUD_TEAM && !userMessage.relayed && (!userMessage.sender || typedSkillRequest) &&
+        !startedOutside(threadId) && !opts?.unattended && !cloudGuestDriven(threadId) && userMessage.via !== "api" ? [] : undefined;
+      const skipSkill = opts?.skipSkill;
+      const leading = skipSkill && parseSkillCommand(providerText, [skipSkill]);
+      const requestText = leading ? leading.request || "Answer the original request without running the command." : providerText;
       const skillCommandText = supportsWorkspaceFiles(instance.driverKind)
-        ? skillsHost.expandSkillCommand(bot, threadId, providerText, instance, personLine ? activeMessages.filter((line) => skipTranscript.has(line.id)) : [], (personLine && !userMessage.relayed && !startedOutside(threadId)) || ["schedule", "manual", "startup"].includes(opts?.automationSource ?? ""))
-        : providerText;
+        ? skillsHost.expandSkillCommand(bot, threadId, requestText, instance, personLine ? activeMessages.filter((line) => skipTranscript.has(line.id)) : [], (personLine && !userMessage.relayed && !startedOutside(threadId)) || ["schedule", "manual", "startup"].includes(opts?.automationSource ?? ""), invoked, skipSkill)
+        : requestText;
       const setupText = agentsMounted ? expandSetupTurnText(skillCommandText) : skillCommandText;
       const userTurnText = (opts?.app?.context ?? "") + (opts?.cardContinuation ? "" : routineRunNote(threadId, opts?.automationSource)) + labelledLine(personLine && !opts?.excludeMessageIds ? userMessage : {}, withReactionNotes(promptWithReply(
         skillAuthoring ? expandLearnTurnText(setupText) : setupText,
@@ -8498,6 +8576,7 @@ async function beginTurn(
       // The tool bridge is decided here: the folder the turn is launched in is known, and the prompt is not built yet.
       applyAgentsBridge(threadId, integrations, cfg, bot, turnEngine(instance, providerConfigs(), registry.lastSnapshot(instance.instanceId), cwd));
       const confined = proactive.fence.confines(threadId), apiFenced = botApiThread(threadId); if (confined || apiFenced) for (const key of Object.keys(integrations) as Array<keyof typeof integrations>) if (!(apiFenced ? BOT_API_TOOLS : READ_AND_DRAFT_TOOLS).has(key)) delete integrations[key]; applySpokenMemory({ bot, threadId, generation: dispatchClaimId, text, agentsMcp: instance.adapter.capabilities.agentsMcp === true, workspaceFiles: supportsWorkspaceFiles(instance.driverKind), memoryEnabled: bot.memoryEnabled !== false, writesRefused: notesRefused || guestConfined, personSpoke: !opts?.coordination && !opts?.cardContinuation && !opts?.automationSource && !opts?.compactOnly && !opts?.computerSelectionContinuation && !commsDepth && !opts?.peerAsk && !userMessage.peerAsk && !userMessage.sender && !userMessage.relayed && userMessage.via !== "api" }, { cloudTeam: Boolean(CLOUD_TEAM), groupByThread: (id) => store.groupByThread(id), activePath: (id) => store.activePath(id), taskByThread: (botId, id) => store.taskByThread(botId, id), layer: (botId, id) => teamHost.layer(botId, id), aboutMe: aboutMeFacts, preferTarget: (id, generation, who) => personPreference.target({ threadId: id, generation } as InternalCapability, who) });
+      const indexed: IndexedSkill[] | undefined = (invoked || skipSkill) && !guestConfined && !apiFenced && !confined && !opts?.app ? [] : undefined;
       const prompt = buildSystemPrompt(persona, liveBot?.soul ?? bot.soul ?? "", [
         { id: "user-profile", label: "About the user", text: userProfileSystemPrompt(teamHost.profileFor(threadId, cfg.profile)) }, { id: "people", label: "People", text: teamMessages.prompt(bot.id, threadId, Boolean(integrations.agents)) }, { id: "long-waits", label: "Waiting on the person", text: teammatePrompts.personBehind(bot.id, threadId) ? teamMessages.longWaits(threadId) : "" },
         { id: "setup", label: "Setup", text: setupSystemPrompt(setupMode, {
@@ -8542,7 +8621,7 @@ async function beginTurn(
         { id: "recent", label: "Recent work", text: recentWorkPrompt(recentWork(recentWorkSources(bot), bot, { userName: CLOUD_TEAM ? teamHost.personName(teamConversationPerson(threadId)) ?? "the team" : cfg.profile?.name?.trim() || "User", currentThreadId: threadId, ...recentWorkFilter(threadId) })) },
         { id: "memory", label: "Memory", text: memorySystemPrompt(teamHost.layer(bot.id, threadId), { managedWrites: Boolean(integrations.agents), fileTools: worksInWorkspace && !apiFenced, enabled: bot.memoryEnabled !== false, writesRefused: notesRefused }) + teamHost.sharedNotesPrompt(bot.id, threadId) },
         // liveBot predates awaited setup work; an assignment PUT in that window must still reach this prompt.
-        { id: "skills", label: "Skills index", text: privateWorkspace ? skillsHost.skillsIndex(store.bot(bot.id) ?? bot, threadId, instance) : "" },
+        { id: "skills", label: "Skills index", text: privateWorkspace ? skillsHost.skillsIndex(store.bot(bot.id) ?? bot, threadId, instance, indexed, skipSkill) : "" },
         { id: "skill-instructions", label: "Skill instructions", text: skillInstructions },
         { id: "playbooks", label: "Playbooks", text: packagePlaybooks },
         { id: "webhook", label: "Webhook provenance", text: opts?.automationSource === "webhook" ? WEBHOOK_PROMPT : opts?.automationSource === "api" ? BOT_API_PROMPT : "" },
@@ -8567,6 +8646,9 @@ async function beginTurn(
       // Before sendTurn: an adapter may emit the whole turn before it resolves.
       handoffs.dispatching(threadId, dispatchClaimId, dispatchContext.handoff);
       const clock = takesTurnClock(userTurnText) ? turnClockLine(Date.now(), hostTimeZone()) + nearLimitNote(limitClock.limit(instanceId), engineName(instanceId), hostTimeZone()) : "";
+      const candidate = !skipSkill && indexed?.length && skillCommandText === providerText
+        ? explainMatch(typedSkillRequest, indexed) : undefined;
+      const skillHint = skipSkill ? `\n\nFor this answer only, do not read, invoke, or follow the ${skipSkill} skill. Treat mentions of that command as plain text.` : candidate ? `\n\nPossible skill for this request: ${candidate.name}. If the request fits, read its SKILL.md from the skills index. This is only a suggestion, never permission to act.` : "";
       const shareNote = skillsHost.shareNote(bot, threadId, Boolean(privateWorkspace));
       const startupRecovery = (opts?.automaticRecoveryIndex ?? 0) < startupBackups(liveBot ?? bot, cfg.automaticRecovery).length;
       const held = limitTakeover.heldAtStart(bot, { instanceId, model }, startupRecovery); // a limit or a sign-out already known: straight to an AI that can carry on, with the reset only when one was named
@@ -8575,7 +8657,7 @@ async function beginTurn(
         threadId,
         botId: bot.id,
         startupRecovery,
-        text: withTurnClock(clock, withRecalled(recalled, attachmentsForBox(dispatchContext.turnText, cwd) + shareNote.text + devsReports.note(threadId, Boolean(integrations.agents)))),
+        text: withTurnClock(clock, withRecalled(recalled, attachmentsForBox(dispatchContext.turnText, cwd) + skillHint + shareNote.text + devsReports.note(threadId, Boolean(integrations.agents)))),
         ...(recalled ? { recalled } : {}),
         images: dispatchContext.images,
         approvalMode: approvalRulesActive(threadId, dispatchClaimId) ? "ask" : approvalModeForTurn(bot, commsDepth > 0, threadId),
@@ -8589,7 +8671,7 @@ async function beginTurn(
         variant,
         resumeCursor: dispatchContext.resumeCursor,
         sessionReset: dispatchContext.sessionReset,
-        ...(dispatchContext.recoveryText !== undefined ? { recoveryText: withTurnClock(clock, attachmentsForBox(dispatchContext.recoveryText, cwd) + shareNote.text) } : {}),
+        ...(dispatchContext.recoveryText !== undefined ? { recoveryText: withTurnClock(clock, attachmentsForBox(dispatchContext.recoveryText, cwd) + skillHint + shareNote.text) } : {}),
         transcript,
         system: prompt.text,
         systemStable: prompt.stable,
@@ -8607,6 +8689,9 @@ async function beginTurn(
       if (dispatch.cancelled) {
         retireProviderTurn(dispatch.value.turnId);
         throw new DirectTurnSetupCancelled("turn stopped during provider setup");
+      }
+      if ((invoked?.length || indexed?.length) && dispatch.value.turnId) {
+        skillUsage.bind(threadId, dispatch.value.turnId, { botId: bot.id, skills: invoked ?? [], indexed, suggestion: candidate, at: Date.now() });
       }
       const requestOwner = directRequestOwners.get(threadId);
       if (requestOwner?.generation === dispatchClaimId && dispatch.value.turnId) {
@@ -11657,7 +11742,7 @@ function skillProposalPersistence(botId: string, threadId: string, opensCard = t
 
 /** Lifecycle metadata only: the exact review copy lives only on the durable approval card. */
 function stagedSkillListing(staged: ReturnType<typeof listStagedSkillWrites>[number]) {
-  const { files: _files, baseSha256: _baseSha256, baseAppliedStageId: _baseAppliedStageId, ...listing } = staged;
+  const { repair: _repair, files: _files, baseSha256: _baseSha256, baseAppliedStageId: _baseAppliedStageId, ...listing } = staged;
   return listing;
 }
 
@@ -11682,6 +11767,13 @@ function rejectDeletedThreadSkillStages(cleanups: Array<{ botId: string; stagedI
   for (const cleanup of cleanups) rejectStagedSkillWrite(cleanup.botId, cleanup.stagedId);
 }
 
+async function regressionWarning(botId: string, staged: Exclude<ReturnType<typeof stageSkillWrite>, { error: string }>, signal?: AbortSignal) {
+  if (CLOUD_TEAM || staged.action !== "update") return;
+  const baseline = privateMatching(botId).get(staged.name)?.matchRevision;
+  if (!baseline) return "No current version for regression testing.";
+  return checkSkillUpdate(botId, staged, baseline, () => sideJobs.text("skill-review", botId), signal);
+}
+
 function applyOwnStagedSkill(
   from: BotRecord,
   threadId: string,
@@ -11698,12 +11790,34 @@ function applyOwnStagedSkill(
   return "error" in applied ? applied : skillsHost.afterOwnApply(from.id, threadId, staged, applied);
 }
 
+function requestSkillApproval(from: BotRecord, threadId: string, staged: Parameters<typeof appendSkillRequestCard>[0]["staged"]) {
+  let card: ReturnType<typeof appendSkillRequestCard>;
+  try {
+    card = appendSkillRequestCard({ botId: from.id, threadId, staged });
+  } catch (error) {
+    rejectStagedSkillWrite(from.id, staged.id);
+    throw error;
+  }
+  appendDecision(DATA_DIR, {
+    threadId,
+    requestId: card.requestId,
+    botId: from.id,
+    botName: from.name,
+    tool: "stage_skill",
+    summary: card.summary,
+    decision: "card-shown",
+    source: "skill",
+  });
+  return card;
+}
+
 function appendSkillRequestCard(args: {
   botId: string;
   threadId: string;
   applied?: boolean;
   previous?: SkillRequestCardData["previous"];
   staged: {
+    repair?: SkillRequestCardData["repair"];
     id: string;
     action: "create" | "update";
     name: string;
@@ -11729,6 +11843,7 @@ function appendSkillRequestCard(args: {
     source: args.staged.source,
     preview: args.staged.files.find((file) => file.path === "SKILL.md")?.content ?? "",
     sha256: args.staged.sha256,
+    ...(args.staged.repair && directChatOf(args.botId, args.threadId) ? { repair: args.staged.repair } : {}),
     ...skillRequestReferences(args.staged),
     warnings: args.staged.warnings,
     createdAt: Date.now(),
@@ -11757,165 +11872,7 @@ function appendSkillRequestCard(args: {
 }
 
 const skillSwitch = createSkillSwitchHost({ store, dataDir: DATA_DIR, persistence: skillProposalPersistence, listBotSkills, readBotSkillFile, noteSkillChange: (botId, threadId) => skillReview.noteSkillChange(botId, threadId) });
-function resolveSkillRequest(args: {
-  botId: string;
-  botName?: string;
-  threadId: string;
-  requestId: string;
-  behavior: "allow" | "deny" | "answer";
-  reviewedSha256?: string;
-}):
-  | { claimed: false }
-  | { claimed: true; status: number; error: string }
-  | { claimed: true; outcome: "allowed-once" | "rejected"; alreadySettled?: true } {
-  const message = store.messagesFor(args.threadId).find(
-    (candidate) => candidate.card?.requestId === args.requestId && candidate.card.skillRequest,
-  );
-  const card = message?.card;
-  const request = card?.skillRequest;
-  if (!request || !card || !message) return { claimed: false };
-  if (request.botId !== args.botId) {
-    return { claimed: true, status: 403, error: "this skill request belongs to a different bot" };
-  }
-  if (isSkillSwitchAction(request.action)) return skillSwitch.resolve(args, message.id, card, { ...request, action: request.action });
-  if (card.answered || card.dismissed) {
-    const cleanup = rejectStagedSkillWrite(args.botId, request.stagedId);
-    if ("applied" in cleanup && cleanup.applied && card.answered !== "allow") {
-      store.patchMessage(args.threadId, message.id, {
-        card: { ...card, answered: "allow", dismissed: false, held: undefined },
-      });
-      return { claimed: true, outcome: "allowed-once", alreadySettled: true };
-    }
-    return { claimed: true, outcome: card.answered === "allow" ? "allowed-once" : "rejected", alreadySettled: true };
-  }
-  if (args.behavior !== "allow") {
-    const rejected = rejectStagedSkillWrite(args.botId, request.stagedId);
-    if ("error" in rejected && rejected.error !== "no such staged skill") {
-      return { claimed: true, status: 409, error: rejected.error };
-    }
-    if ("applied" in rejected) {
-      store.patchMessage(args.threadId, message.id, {
-        card: { ...card, answered: "allow", dismissed: false, held: undefined },
-      });
-      appendDecision(DATA_DIR, {
-        threadId: args.threadId,
-        requestId: args.requestId,
-        botId: args.botId,
-        botName: args.botName,
-        tool: card.tool,
-        summary: card.subtitle,
-        decision: "user-approved",
-        source: "user",
-      });
-      return { claimed: true, outcome: "allowed-once" };
-    }
-    store.patchMessage(args.threadId, message.id, {
-      card: { ...card, answered: "deny", dismissed: true, held: undefined },
-    });
-    appendDecision(DATA_DIR, {
-      threadId: args.threadId,
-      requestId: args.requestId,
-      botId: args.botId,
-      botName: args.botName,
-      tool: card.tool,
-      summary: card.subtitle,
-      decision: "user-denied",
-      source: "user",
-    });
-    return { claimed: true, outcome: "rejected" };
-  }
-  if (typeof request.preview !== "string" || typeof request.sha256 !== "string") {
-    return {
-      claimed: true,
-      status: 409,
-      error: "this proposal was created by an older build — deny it and ask the bot to create it again",
-    };
-  }
-  if (args.reviewedSha256 !== request.sha256) {
-    return {
-      claimed: true,
-      status: 409,
-      error: "reviewedSha256 must match the skill shown on the approval card",
-    };
-  }
-  const previewSha256 = createHash("sha256").update(request.preview).digest("hex");
-  if (previewSha256 !== request.sha256 || skillReferencesSha256(request.references ?? []) !== request.referencesSha256) {
-    return { claimed: true, status: 422, error: "the skill preview changed after review — deny and recreate it" };
-  }
-  const staged = getStagedSkillWrite(args.botId, request.stagedId);
-  if (!staged) {
-    const replayed = applyStagedSkillWrite(args.botId, request.stagedId, {
-      expectedSha256: request.sha256,
-      expectedReferencesSha256: request.referencesSha256 ?? null,
-    });
-    if (
-      "error" in replayed ||
-      replayed.name !== request.name ||
-      replayed.source !== request.source
-    ) {
-      return {
-        claimed: true,
-        status: 422,
-        error: "the staged skill no longer matches this approval card",
-      };
-    }
-    const patched = store.patchMessage(args.threadId, message.id, {
-      card: { ...card, answered: "allow", held: undefined },
-    });
-    if (!patched) {
-      return { claimed: true, status: 409, error: "the learned-skill approval card is no longer available" };
-    }
-    appendDecision(DATA_DIR, {
-      threadId: args.threadId,
-      requestId: args.requestId,
-      botId: args.botId,
-      botName: args.botName,
-      tool: card.tool,
-      summary: card.subtitle,
-      decision: "user-approved",
-      source: "user",
-    });
-    return { claimed: true, outcome: "allowed-once" };
-  }
-  if (
-    request.requestId !== args.requestId ||
-    request.threadId !== args.threadId ||
-    staged.action !== request.action ||
-    staged.name !== request.name ||
-    staged.source !== request.source ||
-    staged.sha256 !== request.sha256 ||
-    staged.referencesSha256 !== request.referencesSha256
-  ) {
-    return { claimed: true, status: 422, error: "the staged skill no longer matches this approval card" };
-  }
-  const applied = applyStagedSkillWrite(args.botId, request.stagedId, {
-    expectedSha256: request.sha256,
-    expectedReferencesSha256: request.referencesSha256 ?? null,
-    onApplied: () => {
-      const patched = store.patchMessage(args.threadId, message.id, {
-        card: { ...card, answered: "allow", held: undefined },
-      });
-      if (!patched) throw new Error("the learned-skill approval card is no longer available");
-    },
-  });
-  if ("error" in applied) {
-    store.patchMessage(args.threadId, message.id, {
-      card: { ...card, held: applied.error },
-    });
-    return { claimed: true, status: 422, error: applied.error };
-  }
-  appendDecision(DATA_DIR, {
-    threadId: args.threadId,
-    requestId: args.requestId,
-    botId: args.botId,
-    botName: args.botName,
-    tool: card.tool,
-    summary: card.subtitle,
-    decision: "user-approved",
-    source: "user",
-  });
-  return { claimed: true, outcome: "allowed-once" };
-}
+const resolveSkillRequest = createSkillResolver(store, skillSwitch);
 
 function sendSkillResolution(
   res: ServerResponse,
@@ -12242,6 +12199,7 @@ function configStatus() {
     features: {
       skillAuthoring: skillAuthoringEnabled(cfg),
       skillReview: cfg.features?.skillReview === true,
+      ...(!CLOUD_TEAM && cfg.features?.skillReviewConfirm === true ? { skillReviewConfirm: true } : {}),
       skillReviewSteps: skillReviewSteps(cfg),
       skillsLibrary: skillsLibraryEnabled(cfg),
       shareLearnedSkills: skillsHost.mode(),
@@ -12618,6 +12576,7 @@ replayCheckNotices(routines.listRoutines(), onCheckPaused);
 pageWatchHost.recover();
 shareRoutines?.recover(); ROUTES.push(createBotOrderRoutes({ store, visibleFor: (auth) => visibleTo(viewerFor(auth)) }), createBotAccessRoutes({ team: CLOUD_TEAM, people: teamOwners.people, store, levelOf, wireBot, publicGroupState, broadcast, audienceChanged, shareRoutines, record: (auth, row) => appendAdminAction(DATA_DIR, { ...row, actor: decisionActorFor(auth) }) }), accessRequests.routes);
 ROUTES.push(createBotPatchRoutes({
+  skillReview,
   store, cfg, registry, sessions, browserRuntime, browserLive, memoryUpkeep, cacheKeepWarm, hostedModels, supportsApprovalMode,
   routines: () => routines, activeVpsThreads,
   hostedWorkspace: HOSTED_WORKSPACE, hostedFullAccessRefusal: HOSTED_FULL_ACCESS_REFUSAL, desktopManaged: DESKTOP_MANAGED, maxWorkspaceBots: MAX_WORKSPACE_BOTS,
@@ -12629,7 +12588,29 @@ ROUTES.push(createBotLifecycleRoutes({
   store, routines: () => routines, interruptAllDirectThreads, cancelDirectTurnDispatch, revokeInternalCapabilitiesForThread,
   activeGroupTurnForBot, cancelGroupTurnOperations, runningTurnInstance, closeOpenApprovals, deleteBotWithLifecycle,
 }));
-ROUTES.push(createBotSkillsRoutes({ store, cfg, listBotSkills, readBotSkillFile, stagedSkillListing }));
+ROUTES.push(createBotSkillsRoutes({ store, cfg, busy: botHasActiveTurn, personal: !CLOUD_TEAM, listBotSkills, readBotSkillFile, stagedSkillListing,
+  proposalEngine: botId => sideJobs.text("skill-review", botId),
+  canPropose: botId => !workspaceMaintenance.active && skillReviewEnabled(cfg) && personalLearning(botId)?.mode !== "off",
+  reuse: (bot, files, sourceName) => {
+    if (workspaceMaintenance.active || !appliesDirectly(bot.id, bot.threadId)) return;
+    const staged = stageSkillWrite(bot.id, { action: "create", source: AUTOMATIC_REVIEW_SOURCE,
+      files, checkConflicts: true, gist: "Copy skill from " + sourceName });
+    if ("error" in staged) return;
+    return requestSkillApproval(bot, bot.threadId, staged).requestId;
+  },
+  propose: (bot, threadId, change, merge) => {
+    if (skillsHost.editable(bot.id, change.name) || !appliesDirectly(bot.id, threadId)) return;
+    const staged = stageSkillWrite(bot.id, {
+      action: "update", targetName: change.name, source: AUTOMATIC_REVIEW_SOURCE, checkConflicts: true,
+      files: [{ path: "SKILL.md", content: change.skillMd }],
+      gist: (merge ? "Merge from " + merge + " · " : "Owner feedback · ") + change.gist,
+    });
+    if ("error" in staged) return;
+    return requestSkillApproval(bot, threadId, staged).requestId;
+  },
+  privateThread: (botId, threadId) => directChatOf(botId, threadId) && !cloudGuestDriven(threadId) && !cloudGuestOpened(threadId),
+  progress: (botId, threadId) => ({ ...skillReview.status(botId, threadId), threshold: personalLearning(botId)?.steps ?? skillReviewSteps(cfg) }),
+}));
 ROUTES.push(createEmailRoutes({ service: emailService }));
 ROUTES.push(phones.routes);
 ROUTES.push(createSkillShareRoutes({ enabled: () => skillsHost.mode() !== "off", botExists: (id) => Boolean(store.bot(id)),
@@ -14154,29 +14135,19 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           source: learnSource(source),
         });
         if ("error" in staged) return json(res, 422, { error: staged.error });
-        if (direct) {
+        const warning = direct ? await regressionWarning(from.id, staged) : undefined;
+        if (warning) staged.warnings.push(warning);
+        if (!connectorThread(from.id, fromThreadId) || !skillAuthoringEnabled(cfg)) {
+          rejectStagedSkillWrite(from.id, staged.id);
+          return json(res, 409, { error: "Skill authoring no longer available" });
+        }
+        if (direct && !warning && appliesDirectly(from.id, fromThreadId)) {
           const applied = applyOwnStagedSkill(from, fromThreadId, staged, direct);
           if ("error" in applied) return json(res, 422, { state: "failed", error: applied.error });
           return json(res, 201, { state: "applied", stagedId: staged.id, name: staged.name, action: staged.action,
             gist: staged.gist, warnings: staged.warnings, ...applied, summary: `Skill ${staged.name} ${staged.action === "create" ? "enabled" : "updated"}.` });
         }
-        let card: ReturnType<typeof appendSkillRequestCard>;
-        try {
-          card = appendSkillRequestCard({ botId: from.id, threadId: fromThreadId, staged });
-        } catch (error) {
-          rejectStagedSkillWrite(from.id, staged.id);
-          throw error;
-        }
-        appendDecision(DATA_DIR, {
-          threadId: fromThreadId,
-          requestId: card.requestId,
-          botId: from.id,
-          botName: from.name,
-          tool: "stage_skill",
-          summary: card.summary,
-          decision: "card-shown",
-          source: "skill",
-        });
+        const card = requestSkillApproval(from, fromThreadId, staged);
         return json(res, 201, {
           state: "pending",
           stagedId: staged.id,

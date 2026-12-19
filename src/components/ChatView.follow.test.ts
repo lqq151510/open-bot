@@ -48,7 +48,23 @@ const render = (props: Bot) => {
 const changed = (before?: DependencyList, after?: DependencyList) =>
   !before || !after || before.length !== after.length || before.some((value, index) => !Object.is(value, after[index]));
 
+it("shows command and read evidence only on annotated replies", () => {
+  const markup = (message: Message) => {
+    fixture.refs = [];
+    fixture.ref = 0;
+    fixture.effects = [];
+    return renderToStaticMarkup(createElement(ChatView, { bot: bot(false, [question, message]) }));
+  };
+  expect(markup(answer)).not.toContain("data-skill-use");
+  const annotated = markup({ ...answer, skillUses: [{ name: "weekly", via: "command" }, { name: "notes", via: "read", match: { nameHits: 1, descriptionHits: 2 } }] });
+  expect(annotated).toContain("Skill command /weekly");
+  expect(annotated).toContain("Read skill · notes");
+  expect(annotated).toContain("Suggested and read");
+  expect(annotated).toContain("Answer again without weekly this time");
+});
+
 it("scrolls a following transcript to the bottom when the finished reply arrives", () => {
+  fixture.refs = [];
   const working = render(bot(true, [question]));
   const settled = render(bot(false, [question, answer]));
   expect(working).toBeDefined();

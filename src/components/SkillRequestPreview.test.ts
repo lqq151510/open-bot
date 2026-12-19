@@ -23,6 +23,17 @@ const request = (extra: Partial<SkillRequestCardData> = {}): SkillRequestCardDat
 });
 
 describe("SkillRequestPreview", () => {
+  it("shows failed draft changes as inert text beside the full reviewed repair", () => {
+    const html = renderToStaticMarkup(createElement(SkillRequestPreview, { request: request({
+      repair: { before: "Title\n<script>old</script>\nKeep\nOld", failed: [1, 3], total: 3 },
+      preview: "Title\nNew\nKeep\nFixed",
+    }) }));
+    expect(html).toContain("− &lt;script&gt;old&lt;/script&gt;");
+    expect(html).toContain("+ Fixed");
+    expect(html).toContain("1, 3");
+    expect(html).toContain("Title\nNew\nKeep\nFixed");
+    expect(html).not.toContain("<script>");
+  });
   it("shows every reference file in full beside SKILL.md", () => {
     const html = renderToStaticMarkup(createElement(SkillRequestPreview, {
       request: request({

@@ -244,10 +244,10 @@ export function createSkillsLibraryHost(deps: SkillsLibraryHostDeps) {
 
     /** A turn's skills index, or the preview's without a thread: the bot's own and library skills, then the ones from
      * this computer, each with a budget of its own. */
-    skillsIndex(bot: BotRecord, threadId: string | undefined, instance?: TurnInstance): string {
+    skillsIndex(bot: BotRecord, threadId: string | undefined, instance?: TurnInstance, indexed?: import("../skill-match.ts").IndexedSkill[], skipSkill?: string): string {
       const assigned = threadId === undefined ? (skillsLibraryEnabled(cfg) ? bot.assignedSkills ?? [] : undefined) : conversationSkills(bot, threadId);
-      return skillsSystemPrompt(bot.id, assigned, threadId === undefined ? undefined : conversationStartedAt(threadId)) +
-        importedSkillsPrompt(importsFor(bot, assigned, instance));
+      return skillsSystemPrompt(bot.id, assigned, threadId === undefined ? undefined : conversationStartedAt(threadId), indexed, skipSkill) +
+        importedSkillsPrompt(importsFor(bot, assigned, instance).filter(skill => skill.name !== skipSkill));
     },
 
     /** The imported skills a turn links into its task folder: the same ones its index lists. */
@@ -257,12 +257,12 @@ export function createSkillsLibraryHost(deps: SkillsLibraryHostDeps) {
 
     /** Each `/name` called for one of the bot's own, library or imported skills, or one its engine loads by itself. `lines`
      * are the turn's own lines when it is a person's turn: only words they typed can call a skill past the start of the text. */
-    expandSkillCommand(bot: BotRecord, threadId: string, text: string, instance?: TurnInstance, lines: ReadonlyArray<{ sendId?: string; text?: string }> = [], ownStart = false): string {
+    expandSkillCommand(bot: BotRecord, threadId: string, text: string, instance?: TurnInstance, lines: ReadonlyArray<{ sendId?: string; text?: string }> = [], ownStart = false, invoked?: import("../skill-usage.ts").InvokedSkill[], skipSkill?: string): string {
       const typed = typedWords(threadId, lines);
-      const mentioned = skillCalls(text, typed, ownStart);
+      const mentioned = skillCalls(text, typed, ownStart).filter(name => name !== skipSkill);
       if (!mentioned.length) return text;
       const assigned = skillsLibraryEnabled(cfg) ? liveAssigned(bot) : undefined;
-      const files = enabledSkillFiles(bot.id, mentioned, assigned);
+      const files = enabledSkillFiles(bot.id, mentioned, assigned, invoked);
       const add = (skills: readonly ImportedSkillView[]) => {
         for (const skill of skills) if (mentioned.includes(skill.name) && !files.has(skill.name)) files.set(skill.name, skill.file);
       };

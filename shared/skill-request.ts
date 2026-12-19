@@ -42,6 +42,8 @@ export interface SkillRequestCardData {
   preview?: string;
   /** Binds approval to the exact bytes shown in preview. */
   sha256?: string;
+  /** Failed draft and case numbers for display only. Approval binds to preview. */
+  repair?: { before: string; failed: number[]; total: number };
   /** references/<topic>.md files shown in full beside the SKILL.md; absent when the skill is SKILL.md alone. */
   references?: Array<{ path: string; content: string }>;
   /** Binds approval to the exact references shown. */

@@ -8,6 +8,7 @@ export type BotUpdatePatch = Partial<
     | "description"
     | "soul"
     | "notifications"
+    | "skillLearning"
     | "cloudBackend"
     | "autoStartVps"
     | "color"

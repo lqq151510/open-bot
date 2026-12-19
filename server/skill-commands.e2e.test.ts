@@ -121,3 +121,83 @@ it("calls a skill mid-message from what a person typed, never from a webhook, an
     await removeTempDir(gates);
   }
 }, hostTimeout(180_000));
+
+it("suggests a private skill for typed words and counts only a successful read", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "omb-natural-skill-"));
+  const calls = join(scratch, "calls.json");
+  const fixture = await launchVerificationServer({ FAKE_CLAUDE_TOOL_CALLS_FILE: calls });
+  try {
+    const api = async (path: string, body?: unknown, token?: string) => {
+      const response = await fetch(fixture.info.url + path, {
+        method: body === undefined ? "GET" : "POST",
+        headers: { "content-type": "application/json", ...(token ? { authorization: "Bearer " + token } : {}) },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      expect(response.ok, path).toBe(true);
+      return await response.json() as any;
+    };
+    const opened = await api("/api/auth/pairing", { label: "Test client", scopes: ["client"] });
+    const { token } = await api("/api/auth/pair", { code: opened.code, label: "Test client" });
+    const { bot } = await api("/api/bots", { name: "Reporter" });
+    const base = "/api/bots/" + bot.id;
+    await api(base + "/skill-template", { name: "weekly-report", description: "整理项目周报", source: "test", enabled: true,
+      text: "---\nname: weekly-report\ndescription: 整理项目周报\n---\nSummarize the project." });
+    const file_path = join(fixture.info.dataDir, "workspaces", bot.id, "skills", "weekly-report", "SKILL.md");
+    const send = async (index: number, person?: string, explicit = false, manual = false) => {
+      const text = (explicit ? "/weekly-report " : "") + "请帮我整理项目周报 " + index;
+      await api(base + "/messages", { threadId: bot.threadId, text, sendId: "natural-skill-send-" + index }, person);
+      await expect.poll(async () => (await api("/api/bots?messages=0")).bots.find((item: { id: string }) => item.id === bot.id).busy ?? false, { timeout: 20000 }).toBe(false);
+      const dump = JSON.parse(readFileSync(fixture.fixtureDumpPath, "utf8"));
+      const prompt = JSON.stringify(dump.prompt.message.content);
+      expect(prompt).toContain("请帮我整理项目周报 " + index);
+      expect(prompt.includes("The user ran your weekly-report skill")).toBe(explicit);
+      expect(prompt.includes("Possible skill for this request: weekly-report")).toBe(Boolean(person) && !explicit && !manual);
+      return (await api(base + "/skills")).skills.find((item: { name: string }) => item.name === "weekly-report").usage;
+    };
+    expect(await send(1)).toEqual({ completed: 0, incomplete: 0 });
+    writeFileSync(calls, JSON.stringify([{ name: "Read", input: { file_path }, ok: false }]));
+    expect(await send(2, token)).toEqual({ completed: 0, incomplete: 0 });
+    writeFileSync(calls, JSON.stringify(Array(2).fill({ name: "Read", input: { file_path }, ok: true })));
+    const badges = async () => (await api("/api/bots")).bots.find((b: { id: string }) => b.id === bot.id)
+      .messages.findLast((m: { turnTerminal?: boolean }) => m.turnTerminal)?.skillUses;
+    expect(await badges()).toBeUndefined();
+    expect(await send(3, token)).toMatchObject({ completed: 1, implicit: 1 });
+    expect(await badges()).toEqual([{ name: "weekly-report", via: "read", match: { nameHits: 2, descriptionHits: 5 } }]);
+    expect(await send(4, token, true)).toMatchObject({ completed: 2, implicit: 1 });
+    writeFileSync(calls, JSON.stringify([{ name: "Read", input: { file_path: "/tmp/other/weekly-report/SKILL.md" }, ok: true }]));
+    expect(await badges()).toEqual([{ name: "weekly-report", via: "command" }]);
+    const messages = (await api("/api/bots")).bots.find((b: { id: string }) => b.id === bot.id).messages;
+    const original = messages.findLast((m: { role: string }) => m.role === "user");
+    const retry = (skipSkill: string) => api(base + "/messages/" + original.id + "/edit",
+      { threadId: bot.threadId, text: original.text, skipSkill, sendId: "retry-without-" + skipSkill }, token);
+    await expect(retry("other")).rejects.toThrow();
+    await retry("weekly-report");
+    await expect.poll(async () => (await api("/api/bots?messages=0")).bots.find((item: { id: string }) => item.id === bot.id).busy ?? false, { timeout: 20000 }).toBe(false);
+    const retryPrompt = JSON.stringify(JSON.parse(readFileSync(fixture.fixtureDumpPath, "utf8")).prompt.message.content);
+    expect(retryPrompt).toContain("do not read, invoke, or follow the weekly-report skill");
+    expect(retryPrompt).not.toContain("The user ran your weekly-report skill");
+    expect(await badges()).toBeUndefined();
+    writeFileSync(calls, JSON.stringify([{ name: "Read", input: { file_path }, ok: true }]));
+    expect(await send(5, token)).toMatchObject({ completed: 3, implicit: 2 });
+    const next = (await api("/api/bots")).bots.find((b: { id: string }) => b.id === bot.id)
+      .messages.findLast((m: { role: string }) => m.role === "user");
+    await api(base + "/messages/" + next.id + "/edit",
+      { threadId: bot.threadId, text: next.text, skipSkill: "weekly-report", sendId: "retry-with-observed-read" }, token);
+    await expect.poll(async () => (await api("/api/bots?messages=0")).bots.find((item: { id: string }) => item.id === bot.id).busy ?? false, { timeout: 20000 }).toBe(false);
+    expect(await badges()).toEqual([{ name: "weekly-report", via: "read" }]);
+    const revision = (await api(base + "/skills")).skills.find((s: { name: string }) => s.name === "weekly-report").matchRevision;
+    const matching = base + "/skills/weekly-report/matching";
+    await expect(api(matching, { revision, matching: "manual" }, token)).rejects.toThrow();
+    await api(matching, { revision, matching: "manual" });
+    writeFileSync(calls, "[]");
+    await send(6, token, false, true);
+    expect(await badges()).toBeUndefined();
+    await send(7, token, true, true);
+    expect(await badges()).toEqual([{ name: "weekly-report", via: "command" }]);
+    await api(matching, { revision, matching: "auto" });
+    await send(8, token);
+  } finally {
+    await fixture.close();
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}, 90000);

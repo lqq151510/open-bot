@@ -40,6 +40,14 @@ async function serve(botId: string) {
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }
 
+it("does not expose personal trial calls on a non-personal server", async () => {
+  const base = await serve("team-bot");
+  const response = await fetch(`${base}/api/bots/team-bot/skills/weekly/trial`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: "{}",
+  });
+  expect(response.status).toBe(403);
+});
+
 describe("importing a skill from GitHub into a bot", () => {
   it("stores the whole folder with its origin and says what arrived and what was left out", async () => {
     const botId = `route-bot-${Math.random().toString(36).slice(2, 10)}`;
